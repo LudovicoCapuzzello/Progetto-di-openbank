@@ -29,6 +29,9 @@ class BenignAIShopperParams(AgentParams):
     purchases_per_week: FloatRange = (5.0, 14.0)
     session_seconds: FloatRange = (1.0, 6.0)
     three_ds_pass_probability: Share = 0.3  # the user must answer the challenge in time
+    # Optional mandate scope: the agent then buys only from these sellers, within the daily cap.
+    allowed_merchants: list[str] | None = None
+    daily_cap_eur: float | None = Field(default=None, gt=0)
 
 
 @register_agent
@@ -66,7 +69,10 @@ class BenignAIShopperAgent(ScriptedAgent):
         if not self.observe(obs):
             return None
         if self.mandate is None:
-            self.mandate = sign_mandate(f"agent:{self.id}", p.mandate_max_eur)
+            self.mandate = sign_mandate(
+                f"agent:{self.id}", p.mandate_max_eur, daily_cap_eur=p.daily_cap_eur,
+                allowed_merchants=tuple(p.allowed_merchants) if p.allowed_merchants else None,
+            )
         if self.rate_per_week is None:
             self.rate_per_week = self.rng.uniform(*p.purchases_per_week)
         mean_gap_h = 7 * 24 / max(self.rate_per_week, 1e-6)
@@ -83,5 +89,7 @@ class BenignAIShopperAgent(ScriptedAgent):
             actor="ai_agent",
             session_seconds=self.rng.uniform(*p.session_seconds),
             mandate=self.mandate,
+            # drawn only when a scope is configured: unscoped scenarios keep their random draws
+            merchant_id=self.rng.choice(p.allowed_merchants) if p.allowed_merchants else None,
         )
         return self.emit(obs, obs.now + timedelta(hours=gap_h), action)

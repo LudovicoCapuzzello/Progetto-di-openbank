@@ -33,7 +33,7 @@ LANE_TYPES = sorted(
     name for name, cls in REGISTRY.items()
     if cls.__module__.startswith(("fraud_redteam.agents.scripted.", "fraud_redteam.agents.benign."))
 )
-FRAUD_TYPES = {"card_testing", "velocity_abuse", "geo_mismatch", "low_and_slow", "bin_enumeration", "synthetic_identity", "rogue_ai_agent", "checkout_bot"}
+FRAUD_TYPES = {"card_testing", "velocity_abuse", "geo_mismatch", "low_and_slow", "bin_enumeration", "synthetic_identity", "rogue_ai_agent", "checkout_bot", "agent_prompt_injection", "agent_mandate_drift"}
 LEGIT_TYPES = {"benign_regular", "benign_traveler", "benign_new_customer", "benign_big_spender", "benign_family", "benign_ai_shopper"}
 
 OutcomeFn = Callable[[int, ScheduledAction], Outcome]

@@ -317,6 +317,33 @@ def _echo_round(n: int, result: Any, verification: dict[str, Any] | None) -> Non
 
 
 @app.command()
+def showcase(
+    runs_root: RunsRoot = Path("runs"),
+    open_report: Annotated[bool, typer.Option("--open/--no-open", help="Open the last comparison in the browser")] = True,
+) -> None:
+    """One-command demo, offline and deterministic: baseline vs hardened rules on the classic and the
+    agentic scenarios, with score, fraud euros, lost sales and holes closed / new / persistent."""
+    import time
+
+    from fraud_redteam.orchestrator.showcase import run_showcase, summary_lines
+
+    start = time.perf_counter()
+    try:
+        results = asyncio.run(run_showcase(runs_root))
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"showcase failed: {type(exc).__name__}: {exc}")
+        return
+    for line in summary_lines(results):
+        typer.echo(line)
+    typer.echo(f"Done in {time.perf_counter() - start:.0f} s (offline, fixed seeds).")
+    html = results[-1].compare_html if results else None
+    if open_report and html is not None:
+        import webbrowser
+
+        webbrowser.open(Path(html).resolve().as_uri())
+
+
+@app.command()
 def stop(
     run_id: Annotated[str | None, typer.Argument(help="Run id (every running run when omitted)")] = None,
     runs_root: RunsRoot = Path("runs"),

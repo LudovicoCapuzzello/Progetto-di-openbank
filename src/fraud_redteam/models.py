@@ -200,6 +200,9 @@ class Mandate(BaseModel):
     agent_id: str
     max_amount_eur: float = Field(gt=0)  # per payment
     signature: str
+    # Optional scope, covered by the signature when set:
+    daily_cap_eur: float | None = Field(default=None, gt=0)  # total per 24 hours
+    allowed_merchants: tuple[str, ...] | None = None  # sellers (or "category:seller") the user approved
 
 
 class Pay(BaseModel):
@@ -219,6 +222,7 @@ class Pay(BaseModel):
     actor: Actor = "human"  # declared by the client
     session_seconds: float | None = None  # checkout page load -> submit; None = human-like default
     mandate: Mandate | None = None  # AI agents acting for a user
+    merchant_id: str | None = None  # marketplace seller paid; None = the shop itself
 
 
 class CreateAccount(BaseModel):
@@ -287,6 +291,7 @@ class PaymentRequest(BaseModel):
     actor: Actor = "human"  # declared client type: a person or an AI agent acting for one
     session_seconds: float | None = None  # time from checkout page load to submit
     mandate: Mandate | None = None  # signed authorisation of an AI agent
+    merchant_id: str | None = None  # marketplace seller paid; None = the shop itself
 
     def wire_json(self) -> dict[str, Any]:
         """The JSON body actually sent to the target (PAN revealed)."""

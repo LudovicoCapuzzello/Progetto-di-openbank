@@ -455,6 +455,7 @@ class _Run:
                 else human_session_seconds(f"{self.seed}-{seq}")  # not run_id: same seed, same requests
             ),
             mandate=action.mandate,
+            merchant_id=action.merchant_id,
         )
 
         initial: PaymentResponse | None = None

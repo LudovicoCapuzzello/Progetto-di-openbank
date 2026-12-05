@@ -186,6 +186,15 @@ def _geo_combo(r: TransactionRecord) -> str | None:
     return f"carta {r.card_country or '?'} / IP {r.ip_country or '?'} / spedizione {r.shipping_country or '?'}"
 
 
+# Scenario label of an agentic attacker -> agent-specific gap type in config/countermeasures.yaml.
+AGENTIC_GAPS: dict[str, str] = {
+    "agent_prompt_injection": "agent_unapproved_seller",
+    "agent_mandate_drift": "agent_mandate_drift",
+    "rogue_ai_agent": "agent_over_mandate",
+    "checkout_bot": "undeclared_automation",
+}
+
+
 def _scenario_findings(
     b: _Builder, scenario: str, fraud_rows: list[TransactionRecord], detection_rate: float | None
 ) -> list[Finding]:
@@ -358,6 +367,24 @@ def _scenario_findings(
                     values={},
                 )
             )
+
+    # AI agents acting outside what their user authorised: one agent-specific gap per scenario.
+    agent_gap = AGENTIC_GAPS.get(scenario)
+    if agent_gap and approved:
+        findings.append(
+            b.make(
+                scenario=scenario,
+                gap_type=agent_gap,
+                rows=approved,
+                conditions=[
+                    Condition(dimension="actor", operator="==", value="ai_agent"),
+                    Condition(dimension="mandate_signature", operator="==", value="valid" if agent_gap != "agent_forged_mandate" else "invalid"),
+                    Condition(dimension="amount_eur", operator="<=", value=max(r.amount_eur for r in approved)),
+                ],
+                detection_rate=detection_rate,
+                values={},
+            )
+        )
 
     # Approved by our engine, stopped only downstream (issuer or rail): luck, not detection.
     downstream = [

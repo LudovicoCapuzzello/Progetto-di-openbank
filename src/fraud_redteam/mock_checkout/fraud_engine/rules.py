@@ -140,6 +140,10 @@ class AgentMandateRule(_RuleBase):
     unverified_score: float
     over_mandate_score: float
     trusted_score: float = 0.0
+    # Mandate scope (0 = not enforced, the weak default): seller not in the mandate's
+    # allowed_merchants (<code>_OUT_OF_SCOPE), or 24-hour total above daily_cap_eur (<code>_DAILY_CAP).
+    out_of_scope_score: float = 0.0
+    daily_cap_score: float = 0.0
 
 
 Rule = Annotated[

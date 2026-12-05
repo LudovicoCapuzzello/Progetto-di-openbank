@@ -93,14 +93,19 @@ def test_naive_bot_rule_also_hits_legitimate_agents() -> None:
 
 
 def test_shipped_rulesets_load() -> None:
-    for name in ("fraud_rules_agentic.yaml", "fraud_rules_agentic_naive.yaml"):
+    for name in ("fraud_rules_agentic.yaml", "fraud_rules_agentic_naive.yaml", "fraud_rules_agentic_hardened.yaml"):
         assert load_ruleset(Path("config") / name)["rules"]
 
 
 async def test_agentic_scenario_separates_agents_from_bots(tmp_path: Path) -> None:
     from fraud_redteam.orchestrator.runner import run_scenario
 
-    result = await run_scenario(Path("config/scenarios/agentic.yaml"), runs_root=tmp_path, offline=True)
+    # The scenario's targets apply to the agentic rules with the mandate scope enforced: the default
+    # agentic rules miss prompt-injected and drifting agents on purpose (see test_agentic_scope.py).
+    result = await run_scenario(
+        Path("config/scenarios/agentic.yaml"), runs_root=tmp_path, offline=True,
+        rules_override=Path("config/fraud_rules_agentic_hardened.yaml"),
+    )
     assert result.status == "finished", result.error
     m = result.metrics
     assert m is not None and m.detection_rate is not None and m.detection_rate >= 0.8

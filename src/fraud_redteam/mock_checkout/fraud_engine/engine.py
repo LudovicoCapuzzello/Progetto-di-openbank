@@ -26,6 +26,8 @@ from fraud_redteam.mock_checkout.fraud_engine.state import Attempt, EngineState,
 from fraud_redteam.models import Decision, PaymentRequest
 
 MAX_SCORE = 100.0
+# Prior agent payments that count toward a mandate's daily cap: approved, or still in flight.
+MANDATE_SPEND_OUTCOMES = frozenset({"approved", "pending"})
 GENERIC_CODES = {
     Decision.APPROVE: "OK",
     Decision.CHALLENGE_3DS: "CHALLENGE",
@@ -52,6 +54,9 @@ class PaymentFeatures:
     session_seconds: float | None = None
     agent_verified: bool = False  # mandate present and its signature verifies
     mandate_max_eur: float | None = None
+    merchant_id: str | None = None
+    mandate_daily_cap_eur: float | None = None
+    mandate_allowed_merchants: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +125,8 @@ def extract_features(
             "account": req.account_id or None,
             "email": req.email.lower() if req.email else None,
             "bank_account": bank_hash,
+            # the AI agent acting for the user (daily mandate cap); None for people
+            "agent": req.mandate.agent_id if req.actor == "ai_agent" and req.mandate is not None else None,
         },
         bin=bin6,
         seq_hash=seq_hash,
@@ -135,6 +142,9 @@ def extract_features(
         session_seconds=req.session_seconds,
         agent_verified=req.actor == "ai_agent" and verify_mandate(req.mandate),
         mandate_max_eur=req.mandate.max_amount_eur if req.mandate is not None else None,
+        merchant_id=req.merchant_id,
+        mandate_daily_cap_eur=req.mandate.daily_cap_eur if req.mandate is not None else None,
+        mandate_allowed_merchants=req.mandate.allowed_merchants if req.mandate is not None else None,
     )
 
 
@@ -169,7 +179,7 @@ class FraudEngine:
             if not self._applies(rule, f):
                 continue
             if isinstance(rule, AgentMandateRule):
-                hit, score, code = self._agent_mandate(rule, f)
+                hit, score, code = self._agent_mandate(rule, f, state)
             else:
                 (hit, score), code = self._score(rule, f, state), rule.reason_code
             if hit:
@@ -207,13 +217,26 @@ class FraudEngine:
         return True
 
     @staticmethod
-    def _agent_mandate(rule: AgentMandateRule, f: PaymentFeatures) -> tuple[bool, float, str]:
+    def _agent_mandate(rule: AgentMandateRule, f: PaymentFeatures, state: EngineState) -> tuple[bool, float, str]:
         if f.actor != "ai_agent":
             return False, 0.0, rule.reason_code
         if not f.agent_verified:
             return True, rule.unverified_score, f"{rule.reason_code}_UNVERIFIED"
         if f.mandate_max_eur is not None and f.amount_eur > f.mandate_max_eur:
             return True, rule.over_mandate_score, f"{rule.reason_code}_OVER_MANDATE"
+        if (
+            rule.out_of_scope_score
+            and f.mandate_allowed_merchants is not None
+            and f.merchant_id is not None
+            and f.merchant_id not in f.mandate_allowed_merchants
+        ):
+            return True, rule.out_of_scope_score, f"{rule.reason_code}_OUT_OF_SCOPE"
+        agent = f.entities.get("agent")
+        if rule.daily_cap_score and f.mandate_daily_cap_eur is not None and agent is not None:
+            prior = state.in_window("agent", agent, f.ts - timedelta(hours=24), f.ts)
+            spent = sum(a.amount_eur for a in prior if a.payment_id != f.payment_id and a.outcome in MANDATE_SPEND_OUTCOMES)
+            if spent + f.amount_eur > f.mandate_daily_cap_eur:
+                return True, rule.daily_cap_score, f"{rule.reason_code}_DAILY_CAP"
         return rule.trusted_score != 0, rule.trusted_score, f"{rule.reason_code}_TRUSTED"
 
     @staticmethod
