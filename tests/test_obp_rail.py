@@ -9,7 +9,7 @@ import pytest
 
 from fraud_redteam.models import BankPayload, SettlementRequest
 from fraud_redteam.safety import TargetNotAllowed, build_client, load_safety_config
-from fraud_redteam.settlement.obp_rail import OBPRail, OBPSettings, obp_smoke
+from fraud_redteam.settlement.obp_rail import OBPRail, OBPSettings, obp_setup, obp_smoke
 
 BASE = "https://apisandbox.openbankproject.com"
 
@@ -99,6 +99,56 @@ async def test_smoke_reads_accounts() -> None:
     client = build_client(load_safety_config(), "obp", base_url=BASE, inner=transport)
     out = await obp_smoke(client, settings())
     assert out["login"] == "ok" and len(out["accounts"]) == 3 and out["accounts"][0]["balance"] == "500.00"
+
+
+async def test_login_falls_back_to_versioned_path() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/my/logins/direct":
+            return httpx.Response(404, json={"message": "not found"})
+        if request.url.path == "/obp/v6.0.0/my/logins/direct":
+            return httpx.Response(201, json={"token": "tok"})
+        return httpx.Response(200, json={"accounts": []})
+
+    client = build_client(load_safety_config(), "obp", base_url=BASE, inner=httpx.MockTransport(handler))
+    out = await obp_smoke(client, settings())
+    assert out["login"] == "ok" and paths[:2] == ["/my/logins/direct", "/obp/v6.0.0/my/logins/direct"]
+
+
+async def test_setup_creates_only_missing_accounts() -> None:
+    created: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/my/logins/direct":
+            return httpx.Response(201, json={"token": "tok"})
+        if path.endswith("/my/accounts"):
+            return httpx.Response(200, json={"accounts": [{"id": "existing", "bank_id": "test-bank", "label": "mine"}]})
+        if path.endswith("/users/current"):
+            return httpx.Response(200, json={"user_id": "user-1"})
+        if path == "/obp/v5.1.0/banks/test-bank/accounts" and request.method == "POST":
+            body = json.loads(request.content)
+            assert body["user_id"] == "user-1" and body["balance"]["amount"] == "0"
+            created.append(body)
+            return httpx.Response(201, json={"account_id": f"new-{len(created)}", "bank_id": "test-bank"})
+        return httpx.Response(404, json={"message": "not found"})
+
+    client = build_client(load_safety_config(), "obp", base_url=BASE, inner=httpx.MockTransport(handler))
+    out = await obp_setup(client, settings(), "test-bank", total=3)
+    assert out["already_owned"] == ["test-bank/existing"]
+    assert [c["account"] for c in out["created"]] == ["test-bank/new-1", "test-bank/new-2"]
+
+
+async def test_password_with_comma_refused_before_any_request() -> None:
+    seen: list[httpx.Request] = []
+    transport = httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(500))
+    client = build_client(load_safety_config(), "obp", base_url=BASE, inner=transport)
+    s = OBPSettings(base_url=BASE, consumer_key="ck", username="u", password="ab,cd")
+    with pytest.raises(Exception, match="comma"):
+        await obp_smoke(client, s)
+    assert seen == []
 
 
 def test_other_hosts_blocked() -> None:

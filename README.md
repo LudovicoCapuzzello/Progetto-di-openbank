@@ -21,17 +21,39 @@ uv run fraud-redteam run config/scenarios/demo.yaml
 
 Il report finisce in `runs/<run_id>/report.html` (anche `.md` e `.json`).
 
+## Demo in tre passi
+
+```powershell
+# 1. Attacco al ruleset di base: 334 pagamenti in una settimana simulata, report con i varchi
+uv run fraud-redteam run config/scenarios/demo.yaml
+# 2. Stesso attacco contro il ruleset con le contromisure applicate
+uv run fraud-redteam run config/scenarios/demo.yaml --rules config/fraud_rules_hardened.yaml
+# 3. Varchi chiusi, nuovi e persistenti tra i due run
+uv run fraud-redteam compare <run_id_1> <run_id_2>
+```
+
+Regolamento live su sandbox (Stripe test mode + Open Bank Project), con un tetto di chiamate per rail:
+
+```powershell
+uv run python scripts/set_obp_credentials.py   # utente sandbox OBP, password nascosta
+uv run fraud-redteam obp-setup                  # crea i conti sandbox mancanti (saldo 0)
+uv run fraud-redteam run config/scenarios/live-demo.yaml
+```
+
+Nel report, la tabella "Live settlements" elenca i PaymentIntent Stripe e le transaction request OBP create dal run. Con `--offline` lo stesso scenario gira senza chiamate esterne.
+
 ## Comandi
 
 | Comando | Cosa fa |
 |---|---|
-| `uv run fraud-redteam run <scenario.yaml> [--dry-run]` | Esegue uno scenario e genera il report |
+| `uv run fraud-redteam run <scenario.yaml> [--rules file] [--offline] [--dry-run]` | Esegue uno scenario e genera il report |
 | `uv run fraud-redteam report [run_id]` | Rigenera il report di un run (l'ultimo se omesso) |
 | `uv run fraud-redteam compare <run_a> <run_b>` | Confronta due run: varchi chiusi, nuovi, persistenti |
 | `uv run fraud-redteam stop [run_id]` | Kill switch: ferma subito i run in corso |
 | `uv run fraud-redteam serve` | Avvia il mock checkout su http://127.0.0.1:8000 |
 | `uv run fraud-redteam stripe-check` | Verifica la chiave Stripe di test con un PaymentIntent da 1 € |
 | `uv run fraud-redteam obp-check` | Login su Open Bank Project sandbox e lettura dei conti |
+| `uv run fraud-redteam obp-setup [--bank test-bank]` | Crea nella sandbox OBP i conti mancanti (1 merchant + pagatori) |
 | `uv run fraud-redteam agents` | Elenca i tipi di agente disponibili |
 
 ## Configurazione (`.env`, mai committato)
@@ -39,9 +61,9 @@ Il report finisce in `runs/<run_id>/report.html` (anche `.md` e `.json`).
 | Variabile | Uso |
 |---|---|
 | `STRIPE_SECRET_KEY` | Chiave Stripe **di test** (`sk_test_…`); con una chiave live il programma si rifiuta di partire |
-| `OBP_BASE_URL`, `OBP_CONSUMER_KEY`, `OBP_USERNAME`, `OBP_PASSWORD` | Utente e consumer della sandbox Open Bank Project (DirectLogin) |
+| `OBP_BASE_URL`, `OBP_CONSUMER_KEY`, `OBP_USERNAME`, `OBP_PASSWORD` | Utente e consumer della sandbox Open Bank Project (DirectLogin). La password non può contenere virgole né virgolette: DirectLogin le usa come separatori |
 | `OBP_PAYER_ACCOUNTS`, `OBP_MERCHANT_ACCOUNT` | Facoltativi: conti sandbox da usare, nel formato `BANK_ID/ACCOUNT_ID` |
-| `ANTHROPIC_API_KEY` | Facoltativo: agente adattivo con Claude (senza chiave usa la baseline bandit) |
+| `ANTHROPIC_API_KEY` | Facoltativo: agente adattivo con Claude (oppure `ant auth login`; senza credenziali usa la baseline bandit) |
 
 ## Vincoli di sicurezza (nel codice, modulo `safety`)
 

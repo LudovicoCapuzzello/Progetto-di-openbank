@@ -93,12 +93,25 @@ class OBPClient:
     def _url(self, path: str, version: str | None = None) -> str:
         return f"{self.s.base_url}/obp/{version or self.s.api_version}{path}"
 
+    LOGIN_PATHS = ("/my/logins/direct", "/obp/v6.0.0/my/logins/direct")
+
     async def login(self) -> None:
-        header = f'DirectLogin username="{self.s.username}", password="{self.s.password}", consumer_key="{self.s.consumer_key}"'
-        resp = await self.client.post(
-            f"{self.s.base_url}/my/logins/direct",
-            headers={"DirectLogin": header, "Content-Type": "application/json"},
-        )
+        # OBP splits the DirectLogin header on "," and strips quotes, with no escaping: such a
+        # password always fails, and every failed attempt counts toward the account lockout.
+        for name, value in (("username", self.s.username), ("password", self.s.password)):
+            if "," in value or '"' in value:
+                raise OBPError(
+                    f"the OBP {name} contains a comma or a double quote, which DirectLogin cannot carry; "
+                    f"change it on the sandbox and run scripts/set_obp_credentials.py again"
+                )
+        header =f'DirectLogin username="{self.s.username}", password="{self.s.password}", consumer_key="{self.s.consumer_key}"'
+        for path in self.LOGIN_PATHS:
+            resp = await self.client.post(
+                f"{self.s.base_url}{path}",
+                headers={"DirectLogin": header, "Content-Type": "application/json"},
+            )
+            if resp.status_code not in (404, 405):
+                break
         if resp.status_code not in (200, 201):
             raise OBPError(f"DirectLogin failed ({resp.status_code}): {_error_text(resp)}")
         self._token = resp.json().get("token")
@@ -119,6 +132,28 @@ class OBPClient:
         for a in resp.json().get("accounts", []):
             accounts.append(OBPAccount(bank_id=a.get("bank_id", ""), account_id=a.get("id") or a.get("account_id", ""), label=a.get("label") or ""))
         return accounts
+
+    async def current_user_id(self) -> str:
+        resp = await self.request("GET", "/users/current")
+        if resp.status_code != 200:
+            raise OBPError(f"reading the current user failed ({resp.status_code}): {_error_text(resp)}")
+        return resp.json().get("user_id", "")
+
+    async def create_account(self, bank_id: str, user_id: str, label: str, currency: str = "EUR") -> OBPAccount:
+        """Create a sandbox account owned by the logged-in user (OBP requires a zero opening balance)."""
+        body = {
+            "user_id": user_id,
+            "label": label,
+            "product_code": "fraud-redteam",
+            "balance": {"currency": currency, "amount": "0"},
+            "branch_id": "",
+            "account_routings": [],
+        }
+        resp = await self.request("POST", f"/banks/{bank_id}/accounts", json=body)
+        if resp.status_code not in (200, 201):
+            raise OBPError(f"creating an account at {bank_id} failed ({resp.status_code}): {_error_text(resp)}")
+        data = resp.json()
+        return OBPAccount(bank_id=data.get("bank_id", bank_id), account_id=data.get("account_id") or data.get("id", ""), label=label)
 
     async def account_balance(self, acc: OBPAccount) -> OBPAccount:
         resp = await self.request("GET", f"/my/banks/{acc.bank_id}/accounts/{acc.account_id}/account")
@@ -229,6 +264,28 @@ class OBPRail(SettlementRail):
         if obp_status in ("INITIATED", "PENDING", "NEXT_CHALLENGE_PENDING", "FORWARDED"):
             return SettlementResult(rail="obp", status="pending", ref=tr_id, live=True, detail=detail)
         return SettlementResult(rail="obp", status="rail_declined", ref=tr_id, live=True, detail=detail)
+
+
+SETUP_LABELS = ("fraud-redteam merchant", "fraud-redteam payer A", "fraud-redteam payer B")
+
+
+async def obp_setup(client: httpx.AsyncClient, settings: OBPSettings, bank_id: str, total: int = 3) -> dict[str, Any]:
+    """Make sure the sandbox user owns `total` accounts (1 merchant + payers) for the OBP rail.
+
+    Only creates what is missing, in the user's own sandbox, with zero balance.
+    """
+    api = OBPClient(client, settings)
+    await api.login()
+    owned = await api.my_accounts()
+    created: list[OBPAccount] = []
+    if len(owned) < total:
+        user_id = await api.current_user_id()
+        for label in SETUP_LABELS[len(owned):total]:
+            created.append(await api.create_account(bank_id, user_id, label))
+    return {
+        "already_owned": [a.key for a in owned],
+        "created": [{"account": a.key, "label": a.label} for a in created],
+    }
 
 
 async def obp_smoke(client: httpx.AsyncClient, settings: OBPSettings) -> dict[str, Any]:

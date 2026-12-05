@@ -262,6 +262,31 @@ def obp_check() -> None:
         _fail(f"OBP check failed: {type(exc).__name__}: {redact(str(exc))}")
 
 
+@app.command("obp-setup")
+def obp_setup_cmd(
+    bank: Annotated[str, typer.Option("--bank", help="Sandbox bank where the accounts are created")] = "test-bank",
+    total: Annotated[int, typer.Option("--total", min=2, max=5, help="Accounts the sandbox user should own (1 merchant + payers)")] = 3,
+) -> None:
+    """Create the missing OBP sandbox accounts (zero balance) used by the OBP rail."""
+    from fraud_redteam.safety.allowlist import build_client, load_safety_config
+    from fraud_redteam.safety.preflight import preflight
+    from fraud_redteam.settlement.obp_rail import OBPSettings, obp_setup
+
+    preflight()
+
+    async def _go() -> dict[str, Any]:
+        settings = OBPSettings.from_env()
+        async with build_client(load_safety_config(), "obp", base_url=settings.base_url) as client:
+            return await obp_setup(client, settings, bank, total)
+
+    try:
+        _print_json(asyncio.run(_go()))
+    except Exception as exc:  # noqa: BLE001
+        from fraud_redteam.safety.audit import redact
+
+        _fail(f"OBP setup failed: {type(exc).__name__}: {redact(str(exc))}")
+
+
 @app.command()
 def agents() -> None:
     """List the registered agent types."""
