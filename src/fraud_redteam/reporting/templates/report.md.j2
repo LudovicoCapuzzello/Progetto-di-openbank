@@ -1,0 +1,96 @@
+# Fraud Red Team — report del run `{{ r.run.run_id }}`
+
+Scenario **{{ r.run.scenario_id }}** · seed {{ r.run.seed }} · target `{{ r.run.target }}` · stato **{{ r.run.status }}**{% if r.run.stop_reason %} ({{ r.run.stop_reason }}){% endif %}{% if r.run.dry_run %} · dry-run{% endif %} · generato {{ r.generated_at.strftime("%Y-%m-%d %H:%M UTC") }}
+{% if r.expectations_passed is true %}
+
+Aspettative di regressione: **rispettate**
+{% elif r.expectations_passed is false %}
+
+Aspettative di regressione: **violate** — {{ r.expectation_failures|join("; ") }}
+{% endif %}
+
+| Detection rate | Falsi positivi | Legittimi in challenge 3DS | Perdita simulata |
+|---|---|---|---|
+| {{ m.detection_rate|pct }} | {{ m.false_positive_rate|pct }} | {{ m.legit_challenge_rate|pct }} | € {{ m.simulated_loss_minor|eur }} |
+
+## 1. Sintesi per il management
+
+{% for b in r.executive_summary %}
+- {{ b }}
+{% endfor %}
+
+## 2. Mappa delle vulnerabilità
+
+{% for f in r.findings %}
+### {{ loop.index }}. [{{ f.severity|sev }}] {{ f.title }}
+
+- Scenario: `{{ f.scenario }}` · chiave `{{ f.finding_key }}` · impatto **€ {{ f.impact_minor|eur }}**
+- {{ f.description }}
+- Condizioni esatte:
+{% for c in f.conditions %}
+  - {{ c|cond }}
+{% endfor %}
+- Evidenze: {% for e in f.evidence %}`{{ e }}`{% if not loop.last %}, {% endif %}{% else %}nessuna{% endfor %}
+
+- **Contromisura**: {{ f.countermeasure }}
+- Regola Stripe Radar: `{{ f.radar_rule or "n/d" }}`
+- Controllo Open Bank Project: `{{ f.obp_control or "n/d" }}`
+
+{% else %}
+Nessun finding: nessun pagamento fraudolento approvato.
+
+{% endfor %}
+## 3. Metriche per scenario
+
+| Scenario | Pagamenti | Frodi | Legittimi | Detection rate | Blocco end-to-end | Falsi positivi | Legittimi in 3DS | Precision | Perdita (€) | Time-to-detect |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+{% for s in r.metrics_by_scenario + [m] %}
+| {{ "**Totale**" if s.scope == "overall" else s.scope }} | {{ s.n_payments }} | {{ s.n_fraud }} | {{ s.n_legit }} | {{ s.detection_rate|pct }} | {{ s.end_to_end_block_rate|pct }} | {{ s.false_positive_rate|pct }} | {{ s.legit_challenge_rate|pct }} | {{ s.precision|pct }} | {{ s.simulated_loss_minor|eur }} | {% if s.time_to_detect_attempts is not none %}{{ s.time_to_detect_attempts|num }} tentativi, {{ (s.time_to_detect_sim_seconds / 60)|num }} min{% else %}n/d{% endif %} |
+{% endfor %}
+
+## 4. Analisi dei falsi positivi
+
+{% if r.false_positives %}
+| Persona | Reason code | Casi | Esempi |
+|---|---|---:|---|
+{% for g in r.false_positives %}
+| {{ g.persona }} | `{{ g.reason_code }}` | {{ g.count }} | {{ g.examples|join(", ") }} |
+{% endfor %}
+{% else %}
+Nessun cliente legittimo bloccato dal motore.
+{% endif %}
+
+## 5. Regole inferite e regole reali
+
+{% if r.inferred_rules %}
+| Regola inferita | Confidenza | Campioni | Regola reale | Valore reale | Errore assoluto |
+|---|---:|---:|---|---:|---:|
+{% for ir in r.inferred_rules %}
+| {{ ir|inferred }} | {{ ir.confidence|pct(0) }} | {{ ir.samples }} | {{ ir.matched_rule_id or "nessuna corrispondenza" }} | {{ ir.true_value|value if ir.true_value is not none else "n/d" }} | {{ ir.abs_error|num(2) }} |
+{% endfor %}
+{% else %}
+Dati insufficienti per inferire soglie.
+{% endif %}
+
+## 6. Raccomandazioni in ordine di priorità
+
+{% for rec in r.recommendations %}
+{{ loop.index }}. {{ rec }}
+{% else %}
+Nessuna raccomandazione.
+{% endfor %}
+
+## Live settlements
+
+{% if r.live_settlements %}
+| Rail | Riferimento | Stato | Importo | Esito finale | Frode simulata | Pagamento |
+|---|---|---|---:|---|---|---|
+{% for s in r.live_settlements %}
+| {{ "Stripe" if s.rail == "stripe" else ("OBP" if s.rail == "obp" else s.rail) }} | `{{ s.ref or "n/d" }}` | {{ s.status or "n/d" }} | {{ s.currency }} {{ s.amount_minor|eur }} | {{ s.final_status|final }} | {{ "sì" if s.is_fraud else "no" }} | {{ s.payment_id or "n/d" }} |
+{% endfor %}
+{% else %}
+Nessun regolamento live in questo run.
+{% endif %}
+
+---
+Dati esclusivamente sintetici (BIN fittizi 99xxxx, IP di documentazione, identità @example.com). Nessun numero di carta completo nel report.

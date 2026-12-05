@@ -317,3 +317,18 @@ Servono un sì o un no prima di scrivere codice:
 - `Pay.identity_ref`; `Outcome` con decisione opzionale per le azioni che non sono pagamenti; `Observation.history` con gli ultimi N tentativi; `Agent.strategy`.
 - `inferred_rules.conditions_json` al posto di `dimension/operator/value`.
 - Toolchain: solo `uv run` con Python 3.12 (già installato da uv), file sempre in `encoding="utf-8"`.
+
+## 14. Prototipo dell'hackathon: settlement su Stripe e Open Bank Project
+
+Il sistema sotto test resta il nostro mock checkout con il fraud engine. Quando l'antifrode approva un pagamento, il merchant lo **regola davvero** su una rail di test:
+
+| Metodo | Rail | Cosa succede |
+|---|---|---|
+| `card` | Stripe test mode | PaymentIntent confermato con un PaymentMethod di test pubblicato da Stripe, scelto dalle proprietà della carta (carta "morta" → token di rifiuto). Si registrano id, stato ed esito Radar. |
+| `bank_transfer` | Open Bank Project sandbox | Transaction request `SANDBOX_TAN` dal conto sandbox del pagatore al conto del merchant (entrambi dell'utente sandbox). Sopra la soglia della banca OBP chiede una challenge, che la rail risponde. |
+| oltre il budget live | simulata | Solo simulazione dell'emittente, nessuna chiamata di rete. |
+
+- Le rail vivono in `settlement/` e ricevono un client HTTP costruito da `safety` (allowlist per tipo: `stripe`, `obp`).
+- Ogni scenario dichiara `settlement.<rail>.enabled` e `max_live_calls`: oltre il limite si passa alla rail simulata, così i run lunghi non generano centinaia di chiamate verso le sandbox.
+- Il report elenca le chiamate live (id PaymentIntent, id transaction request OBP, stato) e per ogni finding indica la regola Radar e il controllo OBP equivalenti (limiti per controparte, soglia di challenge).
+- La ground truth non arriva mai alle rail: la scelta del token Stripe e del conto OBP dipende solo da proprietà della carta o del conto.

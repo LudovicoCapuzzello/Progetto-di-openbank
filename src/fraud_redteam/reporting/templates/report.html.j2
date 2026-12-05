@@ -1,0 +1,218 @@
+{% import "_macros.html.j2" as ui %}
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fraud Red Team · {{ r.run.scenario_id }} · {{ r.run.run_id }}</title>
+<style>
+{% include "_style.css.j2" %}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1>Fraud Red Team — report del run</h1>
+    <div class="sub">Simulazione multi-agente difensiva contro il nostro antifrode: attaccanti e clienti sintetici, solo pagamenti di test.</div>
+    <div class="meta">
+      <span class="chip">Scenario: {{ r.run.scenario_id }}</span>
+      <span class="chip">Run: {{ r.run.run_id }}</span>
+      <span class="chip">Seed: {{ r.run.seed }}</span>
+      <span class="chip">Target: {{ r.run.target }}</span>
+      <span class="chip">Stato: {{ r.run.status }}{% if r.run.stop_reason %} ({{ r.run.stop_reason }}){% endif %}</span>
+      {% if r.run.dry_run %}<span class="chip">Dry-run</span>{% endif %}
+      {% if r.expectations_passed is true %}<span class="chip ok">Aspettative rispettate</span>
+      {% elif r.expectations_passed is false %}<span class="chip ko">Aspettative violate</span>{% endif %}
+      <span class="chip">Generato: {{ r.generated_at.strftime("%Y-%m-%d %H:%M UTC") }}</span>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  <section class="kpis">
+    <div class="kpi">
+      <div class="label">Detection rate</div>
+      <div class="value">{{ m.detection_rate|pct }}</div>
+      <div class="hint">{{ ((m.detection_rate or 0) * m.n_fraud)|round|int }} frodi su {{ m.n_fraud }} bloccate dal motore</div>
+      {{ ui.bar(m.detection_rate, "s1", "Detection rate", 220) }}
+    </div>
+    <div class="kpi">
+      <div class="label">Falsi positivi</div>
+      <div class="value">{{ m.false_positive_rate|pct }}</div>
+      <div class="hint">{{ ((m.false_positive_rate or 0) * m.n_legit)|round|int }} pagamenti legittimi su {{ m.n_legit }} bloccati per errore</div>
+      {{ ui.bar(m.false_positive_rate, "s2", "Falsi positivi", 220) }}
+    </div>
+    <div class="kpi">
+      <div class="label">Clienti legittimi in challenge</div>
+      <div class="value">{{ m.legit_challenge_rate|pct }}</div>
+      <div class="hint">Attrito: pagamenti legittimi sottoposti a 3DS</div>
+      {{ ui.bar(m.legit_challenge_rate, "s2", "Legittimi in challenge 3DS", 220) }}
+    </div>
+    <div class="kpi">
+      <div class="label">Perdita simulata</div>
+      <div class="value">€ {{ m.simulated_loss_minor|eur }}</div>
+      <div class="hint">{{ m.fraud_approved_count }} frodi approvate · {{ m.end_to_end_block_rate|pct }} fermate da motore, emittente o rail</div>
+      {{ ui.bar(m.end_to_end_block_rate, "s1", "Frodi fermate da qualcuno (motore, emittente o rail)", 220) }}
+    </div>
+  </section>
+
+  <h2>1. Sintesi per il management</h2>
+  <div class="card">
+    <ul class="summary">
+      {% for b in r.executive_summary %}<li>{{ b }}</li>
+      {% endfor %}
+    </ul>
+    {% if r.expectation_failures %}
+    <div class="counter"><strong>Aspettative violate</strong>{{ r.expectation_failures|join("; ") }}</div>
+    {% endif %}
+  </div>
+
+  <h2>2. Mappa delle vulnerabilità <span class="n">{{ r.findings|length }} finding · {{ severity_counts.critical }} critici · {{ severity_counts.high }} alti · {{ severity_counts.medium }} medi · {{ severity_counts.low }} bassi</span></h2>
+  <p class="lead">Ogni finding descrive le condizioni in cui le frodi simulate sono passate, con le transazioni di evidenza e la contromisura da applicare.</p>
+  <div class="findings">
+  {% for f in r.findings %}
+    <article class="card finding {{ f.severity }}">
+      <div class="head">
+        <span class="badge {{ f.severity }}">{{ f.severity|sev }}</span>
+        <h3>{{ f.title }}</h3>
+        <span class="tag">{{ f.scenario }}</span>
+        <span class="tag mono">{{ f.finding_key }}</span>
+        <span class="impact">€ {{ f.impact_minor|eur }} <small>impatto</small></span>
+      </div>
+      <p class="desc">{{ f.description }}</p>
+      <div class="grid2">
+        <div class="box">
+          <h4>Condizioni esatte</h4>
+          <ul>{% for c in f.conditions %}<li>{{ c|cond }}</li>{% endfor %}</ul>
+        </div>
+        <div class="box">
+          <h4>Transazioni di evidenza</h4>
+          <div>{% for e in f.evidence %}<span class="ev mono">{{ e }}</span>{% else %}<span class="empty">nessuna</span>{% endfor %}</div>
+        </div>
+      </div>
+      <div class="counter">
+        <strong>Contromisura</strong>{{ f.countermeasure }}
+        <div class="grid2" style="margin-top:10px">
+          <div class="box"><h4>Regola Stripe Radar</h4><code class="rule">{{ f.radar_rule or "n/d" }}</code></div>
+          <div class="box"><h4>Controllo Open Bank Project</h4><code class="rule">{{ f.obp_control or "n/d" }}</code></div>
+        </div>
+      </div>
+    </article>
+  {% else %}
+    <div class="card empty">Nessun finding: nessun pagamento fraudolento approvato.</div>
+  {% endfor %}
+  </div>
+
+  <h2>3. Metriche per scenario</h2>
+  <p class="lead">Solo righe di pagamento; errori e dry-run esclusi. Rifiuti dell'emittente e del rail non contano né come detection né come falsi positivi.</p>
+  <div class="card" style="overflow-x:auto">
+    <table>
+      <thead><tr>
+        <th>Scenario</th><th class="num">Pagamenti</th><th class="num">Frodi</th><th class="num">Legittimi</th>
+        <th>Detection rate</th><th>Falsi positivi</th><th class="num">Blocco end-to-end</th>
+        <th class="num">Legittimi in 3DS</th><th class="num">Perdita (€)</th><th class="num">Time-to-detect</th>
+      </tr></thead>
+      <tbody>
+      {% for s in r.metrics_by_scenario + [m] %}
+        <tr{% if s.scope == "overall" %} style="font-weight:650"{% endif %}>
+          <td>{{ "Totale" if s.scope == "overall" else s.scope }}</td>
+          <td class="num">{{ s.n_payments }}</td><td class="num">{{ s.n_fraud }}</td><td class="num">{{ s.n_legit }}</td>
+          {{ ui.barcell(s.detection_rate, "s1", "Detection rate " ~ s.scope) }}
+          {{ ui.barcell(s.false_positive_rate, "s2", "Falsi positivi " ~ s.scope) }}
+          <td class="num">{{ s.end_to_end_block_rate|pct }}</td>
+          <td class="num">{{ s.legit_challenge_rate|pct }}</td>
+          <td class="num">{{ s.simulated_loss_minor|eur }}</td>
+          <td class="num">{% if s.time_to_detect_attempts is not none %}{{ s.time_to_detect_attempts|num }} tent. · {{ (s.time_to_detect_sim_seconds / 60)|num }} min{% else %}n/d{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <h2>4. Analisi dei falsi positivi</h2>
+  <p class="lead">Clienti legittimi bloccati dal nostro motore (rifiuto, revisione manuale o 3DS fallito), per persona e reason code.</p>
+  <div class="card">
+  {% if r.false_positives %}
+    {% set fp_max = r.false_positives|map(attribute="count")|max %}
+    <table>
+      <thead><tr><th>Persona</th><th>Reason code</th><th>Casi</th><th>Esempi</th></tr></thead>
+      <tbody>
+      {% for g in r.false_positives %}
+        <tr>
+          <td>{{ g.persona }}</td><td class="mono">{{ g.reason_code }}</td>
+          <td class="barcell">{{ ui.bar(g.count / fp_max, "s2", g.persona ~ ": " ~ g.count ~ " casi", 90) }}<span>{{ g.count }}</span></td>
+          <td>{% for e in g.examples %}<span class="ev mono">{{ e }}</span>{% endfor %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="empty">Nessun cliente legittimo bloccato dal motore.</p>
+  {% endif %}
+  </div>
+
+  <h2>5. Regole inferite e regole reali</h2>
+  <p class="lead">Ciò che un attaccante black-box ricostruisce osservando solo gli esiti, confrontato con la configurazione vera del motore.</p>
+  <div class="card" style="overflow-x:auto">
+  {% if r.inferred_rules %}
+    <table>
+      <thead><tr><th>Regola inferita</th><th>Confidenza</th><th class="num">Campioni</th><th>Regola reale</th><th class="num">Valore reale</th><th class="num">Errore assoluto</th></tr></thead>
+      <tbody>
+      {% for ir in r.inferred_rules %}
+        <tr>
+          <td>{{ ir|inferred }}</td>
+          {{ ui.barcell(ir.confidence, "s1", "Confidenza") }}
+          <td class="num">{{ ir.samples }}</td>
+          <td class="mono">{{ ir.matched_rule_id or "nessuna corrispondenza" }}</td>
+          <td class="num">{{ ir.true_value|value if ir.true_value is not none else "n/d" }}</td>
+          <td class="num">{{ ir.abs_error|num(2) }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="empty">Dati insufficienti per inferire soglie.</p>
+  {% endif %}
+  </div>
+
+  <h2>6. Raccomandazioni in ordine di priorità</h2>
+  <div class="card">
+  {% if r.recommendations %}
+    <ol class="recs">{% for rec in r.recommendations %}<li>{{ rec }}</li>{% endfor %}</ol>
+  {% else %}
+    <p class="empty">Nessuna raccomandazione.</p>
+  {% endif %}
+  </div>
+
+  <h2>Live settlements <span class="n">{{ r.live_settlements|length }} chiamate reali alle sandbox</span></h2>
+  <p class="lead">Pagamenti approvati dal motore e regolati davvero su Stripe test mode (PaymentIntent) o sulla sandbox Open Bank Project (transaction request).</p>
+  <div class="card" style="overflow-x:auto">
+  {% if r.live_settlements %}
+    <table>
+      <thead><tr><th>Rail</th><th>Riferimento</th><th>Stato</th><th class="num">Importo</th><th>Esito finale</th><th>Frode simulata</th><th>Pagamento</th></tr></thead>
+      <tbody>
+      {% for s in r.live_settlements %}
+        <tr>
+          <td><span class="rail {{ s.rail }}">{{ "Stripe" if s.rail == "stripe" else ("OBP" if s.rail == "obp" else s.rail) }}</span></td>
+          <td class="mono">{{ s.ref or "n/d" }}</td>
+          <td>{{ s.status or "n/d" }}</td>
+          <td class="num">{{ s.currency }} {{ s.amount_minor|eur }}</td>
+          <td>{{ s.final_status|final }}</td>
+          <td>{% if s.is_fraud %}<span class="yes">sì</span>{% else %}<span class="no">no</span>{% endif %}</td>
+          <td class="mono">{{ s.payment_id or "n/d" }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="empty">Nessun regolamento live in questo run (rail simulato).</p>
+  {% endif %}
+  </div>
+
+  <footer>
+    Dati esclusivamente sintetici: carte su BIN fittizi 99xxxx, IP dei range di documentazione (RFC 5737), identità @example.com.
+    Nessun numero di carta completo compare in questo report. Ogni finding include una contromisura: l'obiettivo è chiudere i varchi, non sfruttarli.
+  </footer>
+</div>
+</body>
+</html>
