@@ -88,5 +88,8 @@ def build_settlement(
         max_live_card=settlement.stripe.max_live_calls if card_rail else 0,
         max_live_bank=settlement.obp.max_live_calls if bank_rail else 0,
         on_live_call=on_live_call,
+        on_rail_unavailable=lambda rail, reason: _warn(
+            f"{rail} rail switched off for the rest of the run, using simulated settlement: {reason}"
+        ),
     )
     return router, clients
