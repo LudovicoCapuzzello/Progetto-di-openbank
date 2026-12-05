@@ -41,7 +41,7 @@ Same agentic traffic against the other rulesets:
 
 The fairness table flags the naive rule on its own: *"benign_ai_shopper blocked 84 times while benign_regular are never blocked"*.
 
-**Live sandbox run** (`live-demo.yaml`, 5 December 2026, run `20261205T111812Z-9b0261`): 51 payments; 10 settled on Stripe test mode (7 succeeded, 3 declined by the test issuer), 8 bank transfers COMPLETED on the OBP sandbox. The OBP merchant account balance went up by exactly €577.73, the sum of the 8 transfers in the run.
+**Live sandbox run** (`live-demo.yaml`, 5 December 2026, run `20261205T111812Z-9b0261`): 51 payments; 10 settled on Stripe test mode (7 succeeded, 3 declined by the test issuer), 8 bank transfers COMPLETED on the OBP sandbox. The OBP merchant account balance went up by exactly €577.73, the sum of the 8 transfers in the run. The report lists every PaymentIntent and OBP transaction request id, with our engine's decision next to the Radar outcome Stripe returned for the same card payment (`authorized`, risk `normal` on these test PaymentMethods).
 
 ## The three challenge questions
 
@@ -100,7 +100,7 @@ Design notes: [docs/ARCHITETTURA.md](docs/ARCHITETTURA.md) (Italian). Test log o
 
 | Criterion | What is there | Where to check |
 |---|---|---|
-| **Completion** | End-to-end prototype: 10 attack types and 6 honest profiles, rules engine, discrete-event orchestrator, HTML/MD/JSON reports, run comparison, Claude analyst with verification, Stripe and OBP rails, one-command showcase, CI. 349 automated tests. | `uv run pytest`, `uv run fraud-redteam showcase` |
+| **Completion** | End-to-end prototype: 10 attack types and 6 honest profiles, rules engine, discrete-event orchestrator, HTML/MD/JSON reports, run comparison, Claude analyst with verification, Stripe and OBP rails, one-command showcase, CI. 350 automated tests. | `uv run pytest`, `uv run fraud-redteam showcase` |
 | **Business viability** | A buyer (risk teams of PSPs, acquirers, banks, marketplaces) and a problem in money: fraud euros and lost honest sales in one score. | "Business" below |
 | **Challenges** | All three questions answered with code, scenarios and numbers, including attacks on AI shopping agents. | Tables above |
 | **Usage of tech** | Stripe test mode (PaymentIntents, Radar outcome), Open Bank Project sandbox (DirectLogin, accounts, transaction requests, SCA challenge), Claude API (structured outputs, refusals handled). | `src/fraud_redteam/settlement/`, `src/fraud_redteam/analysis/llm_analyst.py` |
@@ -162,5 +162,5 @@ All commands run with `uv run` (uv installs Python 3.12). Scenarios: `config/sce
 
 1. Graph analysis for low-and-slow rings.
 2. `harden` / `loop`: apply countermeasures automatically round after round, with a holdout of never-seen attack families.
-3. Adapters for real fraud engines (Radar rules in test mode, bank engines) and a side-by-side "our rules vs Radar" table.
+3. Adapters for real fraud engines (Radar rules in test mode, bank engines), so the same attacks score two engines side by side.
 4. Calibrate honest profiles on the customer's aggregated data.
