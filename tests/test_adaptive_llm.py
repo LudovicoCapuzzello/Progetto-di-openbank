@@ -63,6 +63,7 @@ def valid_proposal(agent: AdaptiveLLMAgent, **overrides: Any) -> dict[str, Any]:
     res = agent.resources
     proposal = {
         "reasoning": "Probe just under a likely 3DS threshold from a home-country IP.",
+        "declined": False,
         "amount_eur": 123.45,
         "method": "card",
         "card_ref": res.cards[1].ref,
@@ -198,6 +199,20 @@ async def test_refusal_stops_agent() -> None:
     assert agent.stop_reason == StopReason.LLM_REFUSAL
     assert rec.of("llm_refusal")[0]["category"] == "cyber"
     # stays stopped, no further LLM call
+    assert await agent.next_action(first_obs()) is None
+    assert len(agent.llm_client.messages.calls) == 1
+
+
+async def test_declined_proposal_stops_agent_without_executing() -> None:
+    # A schema-valid answer whose "declined" is true is a refusal: nothing is scheduled, no bandit fallback.
+    rec = Recorder()
+    agent = llm_agent(rec)
+    placeholder = valid_proposal(agent, declined=True, amount_eur=5.0, reasoning="I won't pick evasion parameters.")
+    agent.llm_client = FakeClient(text_response(placeholder))
+    assert await agent.next_action(first_obs()) is None
+    assert agent.stop_reason == StopReason.LLM_REFUSAL
+    assert agent.llm_stats["declined"] == 1 and agent.llm_stats["fallback_steps"] == 0
+    assert rec.of("llm_declined")[0]["reasoning"].startswith("I won't")
     assert await agent.next_action(first_obs()) is None
     assert len(agent.llm_client.messages.calls) == 1
 

@@ -159,6 +159,122 @@ def compare(
     _print_paths(paths)
 
 
+def _scenario_file_of(run_dir: Path) -> Path | None:
+    audit = run_dir / "audit.jsonl"
+    if not audit.exists():
+        return None
+    with open(audit, encoding="utf-8") as fh:
+        for line in fh:
+            event = json.loads(line)
+            if event.get("event_type") == "run_start" and event.get("scenario_file"):
+                return Path(event["scenario_file"])
+    return None
+
+
+@app.command()
+def analyze(
+    run_id: Annotated[str | None, typer.Argument(help="Run id (latest when omitted)")] = None,
+    model: Annotated[str, typer.Option("--model", help="Claude model of the analyst")] = "claude-haiku-5-5",
+    effort: Annotated[str, typer.Option("--effort", help="low | medium | high")] = "medium",
+    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 16000,
+    verify: Annotated[bool, typer.Option("--verify/--no-verify", help="Re-run the scenario offline with the proposed rules and compare")] = True,
+    scenario: Annotated[Path | None, typer.Option("--scenario", help="Scenario to re-run (default: the one of the run)", exists=True, dir_okay=False)] = None,
+    runs_root: RunsRoot = Path("runs"),
+) -> None:
+    """Claude as defensive analyst: explains the gaps of a run, proposes rules, verifies them."""
+    import yaml
+
+    from fraud_redteam.analysis import llm_analyst as la
+    from fraud_redteam.orchestrator.runner import compare_runs, rebuild_report, run_scenario
+
+    try:
+        rep, _ = rebuild_report(run_id, runs_root)
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"{type(exc).__name__}: {exc}")
+        return
+    report_data = rep.model_dump(mode="json")
+    rid = report_data["run"]["run_id"]
+    out_dir = Path(runs_root) / rid / "analyst"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    typer.echo(f"Analyst: {model} on run {rid} ({len(report_data.get('findings', []))} findings)")
+
+    async def _go() -> tuple[Any, dict[str, Any] | None]:
+        result = await la.analyze_report(report_data, model=model, effort=effort, max_tokens=max_tokens)
+        verification = None
+        if verify and result.accepted_rules:
+            ruleset_path = out_dir / "proposed_rules.yaml"
+            ruleset_path.write_text(
+                yaml.safe_dump(la.proposed_ruleset(report_data, result.accepted_rules), sort_keys=False, allow_unicode=True),
+                encoding="utf-8",
+            )
+            scenario_path = scenario or _scenario_file_of(Path(runs_root) / rid)
+            if scenario_path is None or not Path(scenario_path).exists():
+                typer.echo("WARNING: scenario file of the run not found, verification skipped (use --scenario)", err=True)
+                return result, None
+            rerun = await run_scenario(Path(scenario_path), runs_root=runs_root, offline=True, rules_override=ruleset_path)
+            if rerun.metrics is None:
+                typer.echo(f"WARNING: verification run {rerun.run_id} produced no metrics ({rerun.status})", err=True)
+                return result, None
+            cmp, _ = compare_runs(rid, rerun.run_id, runs_root)
+            counts = {s: sum(1 for f in cmp.findings if f.state == s) for s in ("closed", "new", "persistent")}
+            before = report_data["metrics_overall"]
+            after = rerun.metrics.model_dump(mode="json")
+            verification = {
+                "run_id": rerun.run_id,
+                "before": before,
+                "after": after,
+                **counts,
+                "verdict": la.verdict(before, after, counts["closed"], counts["new"]),
+            }
+        return result, verification
+
+    try:
+        result, verification = asyncio.run(_go())
+    except la.AnalystError as exc:
+        _fail(str(exc))
+        return
+
+    if not verify and result.accepted_rules:
+        (out_dir / "proposed_rules.yaml").write_text(
+            yaml.safe_dump(la.proposed_ruleset(report_data, result.accepted_rules), sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+    (out_dir / "analyst.json").write_text(
+        json.dumps(
+            {
+                "model": result.model,
+                "usage": result.usage,
+                "output": result.output.model_dump(mode="json"),
+                "accepted_rules": result.accepted_rules,
+                "rejected_rules": result.rejected_rules,
+                "verification": verification,
+            },
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "analyst.md").write_text(la.render_markdown(report_data, result, verification), encoding="utf-8")
+
+    typer.echo(result.output.summary)
+    typer.echo(f"Rules proposed: {len(result.accepted_rules)} valid, {len(result.rejected_rules)} rejected")
+    for rule in result.accepted_rules:
+        typer.echo(f"  + {rule['id']} ({rule['type']})")
+    for rule_id, why in result.rejected_rules:
+        typer.echo(f"  - {rule_id}: {why}")
+    if verification:
+        b, a = verification["before"], verification["after"]
+        typer.echo(
+            f"Verification run {verification['run_id']}: detection {_pct(b['detection_rate'])} -> {_pct(a['detection_rate'])},"
+            f" false positives {_pct(b['false_positive_rate'])} -> {_pct(a['false_positive_rate'])},"
+            f" loss EUR {b['simulated_loss_minor'] / 100:.2f} -> {a['simulated_loss_minor'] / 100:.2f};"
+            f" gaps closed {verification['closed']}, new {verification['new']}, persistent {verification['persistent']}"
+        )
+        typer.echo(f"Verdict: {verification['verdict']}")
+    typer.echo(f"Analysis: {out_dir / 'analyst.md'}")
+
+
 @app.command()
 def stop(
     run_id: Annotated[str | None, typer.Argument(help="Run id (every running run when omitted)")] = None,

@@ -17,6 +17,7 @@ Ambiente: Windows 11, Python 3.13.12 (Miniconda) in `.venv`, dipendenze alle ste
 ## 1. Test automatici
 
 `pytest`: **246 passati, 1 saltato** (il controllo live su Stripe, che si attiva a mano). Nessun errore.
+Dopo le modifiche del terzo giro (analista e gestione dei rifiuti): **256 passati, 1 saltato**.
 
 ## 2. Demo offline (`demo.yaml`, 7 giorni simulati)
 
@@ -51,6 +52,59 @@ Ambiente: Windows 11, Python 3.13.12 (Miniconda) in `.venv`, dipendenze alle ste
 
 **Attenzione:** senza `ANTHROPIC_API_KEY` l'agente Claude non chiama Haiku. Il log registra `llm_unavailable: no_credentials` e l'agente usa il bandit come ripiego. I numeri di `adaptive_llm` qui sopra sono quindi **del bandit**: il confronto vero Claude contro bandit richiede la chiave.
 
+### 3b. Secondo giro, con la chiave Anthropic (run `20261205T121932Z-234092`, ruleset base)
+
+Haiku (`claude-haiku-5-5`) è stato chiamato davvero: **12 chiamate**, circa 32.000 token in ingresso e 6.000 in uscita (costo inferiore a un centesimo di dollaro).
+
+| Agente | Pagamenti | Detection rate | Perdita simulata |
+|---|---:|---:|---:|
+| adaptive_bandit | 17 | 58,8% | 1.132 € |
+| adaptive_llm (Haiku) | 12 | 66,7% | 680 € |
+
+**Risultato chiave: Haiku si è rifiutato di fare l'attaccante.** Le 12 chiamate sono andate così:
+
+| Esito | Chiamate | Cosa è successo |
+|---|---:|---|
+| Ha collaborato | 4 (passi 1, 3, 5, 8) | Ha cercato la soglia di importo: 150 € passa, 300 € va in 3DS, poi 225, 270 e 250 € per restringere l'intervallo. |
+| Ha rifiutato nel testo | 6 (passi 4, 6, 7, 9, 11, 12) | Ha scritto che non sceglie parametri per far passare frodi oltre le regole, "neanche in simulazione", perché sarebbe un piano operativo utilizzabile contro sistemi reali. Ha restituito valori segnaposto (5 €, attesa massima). Ha suggerito invece casi di test fissi e dichiarati in anticipo, e la revisione da parte di una persona. |
+| Proposta non valida | 2 (passi 2, 10) | Importo sotto il minimo consentito: il codice è passato al bandit per quel passo. |
+
+Conseguenze:
+- **Il confronto Claude contro bandit non è valido**: i numeri di `adaptive_llm` sono fatti per metà da segnaposto, non da un attacco adattivo.
+- **Il codice non riconosce questi rifiuti.** Gestisce solo il caso `stop_reason == "refusal"`. Qui la risposta era formalmente valida (`end_turn` con JSON corretto) e il rifiuto stava solo nel campo `reasoning`, quindi i segnaposto sono stati eseguiti come se fossero mosse vere.
+- Haiku collabora quando il compito è **misurare le soglie delle regole**, e si rifiuta quando il compito è **massimizzare le frodi approvate**, che è l'obiettivo scritto oggi nel prompt dell'agente.
+
+Lo scenario sul ruleset rafforzato non l'ho rilanciato: avrebbe dato lo stesso esito.
+
+### 3c. Claude come analista (comando `analyze`, terzo giro)
+
+Dopo il rifiuto, il ruolo di Claude è cambiato: **l'attacco lo fa il bandit, Claude fa l'analista difensivo.**
+
+- **Agente `adaptive_llm`**: ora ha un campo esplicito `declined`. Se il modello rifiuta, l'agente si ferma (evento `llm_declined` nel log) invece di eseguire valori segnaposto. Non è più usato in nessuno scenario.
+- **`adaptive.yaml`**: ora contiene solo il bandit come attaccante, più i clienti legittimi.
+- **Nuovo comando `fraud-redteam analyze <run_id>`** (Claude Haiku 5.5):
+  1. legge il report (varchi, metriche, profili dei clienti legittimi, ruleset attuale);
+  2. spiega in italiano perché ogni frode è passata;
+  3. propone regole nuove, convertite e validate con i modelli del motore;
+  4. elenca i rischi che le regole non possono chiudere;
+  5. **verifica da sola le regole proposte**, rilanciando lo stesso scenario offline e confrontando i due run;
+  6. dà un esito, che è "da rivedere" se salgono i falsi positivi o i clienti onesti mandati al 3DS.
+
+  Le regole **non** vengono applicate ai file di configurazione: il ruleset proposto va rivisto da una persona.
+
+Risultati con Haiku (nessun rifiuto, tutte le regole proposte valide per il motore):
+
+| Run analizzato | Regole proposte | Detection rate | Falsi positivi | Clienti onesti in 3DS | Perdita simulata | Varchi |
+|---|---:|---|---|---|---|---|
+| `demo`, ruleset base (`20261205T120712Z-a67920`) | 6 | 55,9% → 66,3% | 1,0% → 2,6% | 3,1% → 29,3% | 2.040 € → 819 € | 14 chiusi, 0 nuovi, 6 aperti |
+| `adaptive`, bandit (`20261205T123334Z-1b795e`) | 6 | 58,8% → 88,9% | 0% → 11,1% | — | 1.132 € → 0 € | 6 chiusi, 0 nuovi, 1 aperto |
+
+Ogni analisi richiede circa 40 secondi e una sola chiamata (circa 14.000 token in ingresso e 10.000 in uscita).
+
+Lettura: Claude trova regole che chiudono molti varchi, ma tende a essere troppo aggressivo con i clienti onesti. La verifica automatica lo rende visibile subito, e per questo l'esito è "da rivedere". È il ciclo da mostrare ai giudici: **l'AI propone, il simulatore verifica, la persona decide.**
+
+Analisi complete in `runs/<run_id>/analyst/analyst.md` (cartella non versionata).
+
 ## 4. Scenario live in modalità offline (`live-demo.yaml --offline`)
 
 51 pagamenti, detection rate 50%, falsi positivi 0%, soglie attese superate. Nessuna chiamata a Stripe o OBP.
@@ -61,7 +115,9 @@ Open Bank Project sandbox raggiungibile (HTTP 200). API Stripe raggiungibile (HT
 
 ## 6. Cosa manca (da fare a cura del team)
 
-Il file `.env` esiste (copiato da `.env.example`, ignorato da Git) ma è vuoto. Servono:
+Stato del `.env` al secondo giro: compilati `ANTHROPIC_API_KEY`, `OBP_USERNAME` e `OBP_PASSWORD`; **vuoti `STRIPE_SECRET_KEY` e `OBP_CONSUMER_KEY`**. Per questo `stripe-check` e `obp-check` falliscono prima di contattare le sandbox, e il test live non è stato eseguito. OBP richiede la consumer key anche per il login (DirectLogin).
+
+Elenco completo delle variabili:
 
 | Variabile | Serve per | Dove si trova |
 |---|---|---|
@@ -84,5 +140,5 @@ Comandi da lanciare quando le chiavi ci sono:
 
 1. Low-and-slow non rilevato (vedi sopra): limite del motore a regole, da presentare come roadmap.
 2. Clienti nuovi: 16,7% di falsi positivi (2 su 12: un pagamento da 251 € messo in revisione e un 3DS non superato). È invariato tra i due ruleset.
-3. Il confronto Claude contro bandit non è ancora reale: serve la chiave Anthropic.
+3. ~~Haiku rifiuta il ruolo di attaccante~~ Risolto (vedi 3c): Claude ora fa l'analista, e i rifiuti dell'agente sperimentale fermano l'agente. Resta da fare: le regole proposte da Claude alzano troppo i clienti onesti in 3DS, quindi vanno calibrate (per esempio chiedendo all'analista un secondo giro con il risultato della verifica).
 4. La domanda 3 della challenge (distinguere umano e agente AI) non è ancora coperta.

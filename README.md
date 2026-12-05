@@ -30,9 +30,15 @@ uv run fraud-redteam run config/scenarios/demo.yaml
 uv run fraud-redteam run config/scenarios/demo.yaml --rules config/fraud_rules_hardened.yaml
 # 3. Varchi chiusi, nuovi e persistenti tra i due run
 uv run fraud-redteam compare <run_id_1> <run_id_2>
-# 4. Attaccanti adattivi: bandit contro Claude Haiku (serve ANTHROPIC_API_KEY, altrimenti l'agente Claude usa il bandit)
+# 4. Claude come analista: spiega i varchi del run, propone regole e le verifica rilanciando lo scenario
+uv run fraud-redteam analyze <run_id_1>
+# 5. Attaccante adattivo (bandit) che impara dagli esiti
 uv run fraud-redteam run config/scenarios/adaptive.yaml
 ```
+
+`analyze` usa Claude Haiku 5.5 (`--model` per cambiarlo) e serve `ANTHROPIC_API_KEY` nel `.env`. Scrive in `runs/<run_id>/analyst/` la spiegazione dei varchi (`analyst.md`), il ruleset proposto (`proposed_rules.yaml`, non applicato ai file di configurazione) e l'esito della verifica: varchi chiusi, detection rate, falsi positivi, perdita simulata. Se le regole alzano i falsi positivi, l'esito lo segnala come "da rivedere".
+
+Claude non fa l'attaccante: nei test del 5 dicembre Claude Haiku ha rifiutato di scegliere mosse per massimizzare le frodi approvate, mentre ha collaborato pienamente come analista. L'agente `adaptive_llm` resta come esperimento e si ferma quando il modello rifiuta.
 
 Con il ruleset base lo scenario `demo` non rispetta le soglie attese (`Expectations: FAILED`); con `fraud_rules_hardened.yaml` le rispetta (`PASSED`). Il varco che resta aperto anche nel ruleset rafforzato è il low-and-slow: ogni identità sembra un cliente normale e per vederlo serve una correlazione tra entità che il motore a regole non fa.
 
@@ -52,6 +58,7 @@ Nel report, la tabella "Live settlements" elenca i PaymentIntent Stripe e le tra
 |---|---|
 | `uv run fraud-redteam run <scenario.yaml> [--rules file] [--offline] [--dry-run]` | Esegue uno scenario e genera il report |
 | `uv run fraud-redteam report [run_id]` | Rigenera il report di un run (l'ultimo se omesso) |
+| `uv run fraud-redteam analyze [run_id] [--model ...] [--no-verify]` | Claude come analista: spiega i varchi, propone regole e le verifica rilanciando lo scenario offline |
 | `uv run fraud-redteam compare <run_a> <run_b>` | Confronta due run: varchi chiusi, nuovi, persistenti |
 | `uv run fraud-redteam stop [run_id]` | Kill switch: ferma subito i run in corso |
 | `uv run fraud-redteam serve` | Avvia il mock checkout su http://127.0.0.1:8000 |
