@@ -31,6 +31,20 @@ class OBPError(RuntimeError):
     pass
 
 
+class OBPAuthError(OBPError):
+    """DirectLogin refused or unusable. Never retried: failed logins lock the sandbox user."""
+
+
+# HTTP statuses that mean the bank refused this payment (validation, limits, business rules).
+# Everything else (401, 403, 404, 429, 5xx, ...) is a technical failure: status "error",
+# which the metrics exclude instead of counting it as a refusal.
+BUSINESS_REFUSAL_HTTP = frozenset({400, 409, 422})
+
+
+def _failure_status(http_status: int) -> str:
+    return "rail_declined" if http_status in BUSINESS_REFUSAL_HTTP else "error"
+
+
 @dataclass
 class OBPAccount:
     bank_id: str
@@ -98,13 +112,14 @@ class OBPClient:
     async def login(self) -> None:
         # OBP splits the DirectLogin header on "," and strips quotes, with no escaping: such a
         # password always fails, and every failed attempt counts toward the account lockout.
+        self._token = None
         for name, value in (("username", self.s.username), ("password", self.s.password)):
             if "," in value or '"' in value:
-                raise OBPError(
+                raise OBPAuthError(
                     f"the OBP {name} contains a comma or a double quote, which DirectLogin cannot carry; "
                     f"change it on the sandbox and run scripts/set_obp_credentials.py again"
                 )
-        header =f'DirectLogin username="{self.s.username}", password="{self.s.password}", consumer_key="{self.s.consumer_key}"'
+        header = f'DirectLogin username="{self.s.username}", password="{self.s.password}", consumer_key="{self.s.consumer_key}"'
         for path in self.LOGIN_PATHS:
             resp = await self.client.post(
                 f"{self.s.base_url}{path}",
@@ -113,14 +128,27 @@ class OBPClient:
             if resp.status_code not in (404, 405):
                 break
         if resp.status_code not in (200, 201):
-            raise OBPError(f"DirectLogin failed ({resp.status_code}): {_error_text(resp)}")
-        self._token = resp.json().get("token")
-        if not self._token:
-            raise OBPError("DirectLogin returned no token")
+            raise OBPAuthError(f"DirectLogin failed ({resp.status_code}): {_error_text(resp)}")
+        try:
+            token = resp.json().get("token")
+        except ValueError:
+            token = None
+        if not token:
+            raise OBPAuthError("DirectLogin returned no token")
+        self._token = token
 
     async def request(self, method: str, path: str, *, version: str | None = None, json: Any = None) -> httpx.Response:
+        """Authenticated call. On 401 (token expired or revoked) logs in again once and retries once:
+        a 401 means the request was not executed, so the retry cannot duplicate a payment."""
         if self._token is None:
             await self.login()
+        resp = await self._send(method, path, version, json)
+        if resp.status_code == 401:
+            await self.login()  # raises OBPAuthError if the credentials no longer work
+            resp = await self._send(method, path, version, json)
+        return resp
+
+    async def _send(self, method: str, path: str, version: str | None, json: Any) -> httpx.Response:
         headers = {"DirectLogin": f'token="{self._token}"', "Content-Type": "application/json"}
         return await self.client.request(method, self._url(path, version), headers=headers, json=json)
 
@@ -209,24 +237,51 @@ class OBPRail(SettlementRail):
         self._payers: list[OBPAccount] | None = None
         self._merchant: OBPAccount | None = None
 
+    def _disable(self, exc: BaseException) -> None:
+        self.unavailable_reason = f"{type(exc).__name__}: {exc}"[:300]
+
+    async def _prepare(self) -> None:
+        """Login and account resolution, once per run. Any failure here is permanent for the run
+        (wrong credentials, missing accounts, malformed account ids): the rail switches itself off
+        instead of trying again on every payment, which would also lock the sandbox user."""
+        if self.unavailable_reason is not None:
+            raise OBPAuthError(self.unavailable_reason)
+        try:
+            if self.api._token is None:
+                await self.api.login()
+            await self._resolve_accounts()
+        except Exception as exc:
+            self._disable(exc)
+            raise
+
     async def _resolve_accounts(self) -> None:
         if self._payers is not None:
             return
+
         def parse(key: str) -> OBPAccount:
-            bank_id, account_id = key.split("/", 1)
+            bank_id, sep, account_id = key.strip().partition("/")
+            if not (sep and bank_id and account_id):
+                raise OBPError(f"malformed OBP account '{key}': expected BANK_ID/ACCOUNT_ID")
             return OBPAccount(bank_id=bank_id, account_id=account_id)
-        if self.settings.merchant_account and self.settings.payer_accounts:
-            self._merchant = parse(self.settings.merchant_account)
-            self._payers = [parse(k) for k in self.settings.payer_accounts]
+
+        merchant = parse(self.settings.merchant_account) if self.settings.merchant_account else None
+        configured_payers = [parse(k) for k in self.settings.payer_accounts]
+        if merchant is not None and configured_payers:
+            self._merchant, self._payers = merchant, configured_payers
             return
         owned = await self.api.my_accounts()
-        if len(owned) < 2:
+        if merchant is None:
+            # payers from OBP_PAYER_ACCOUNTS if given, merchant = first other owned account
+            payer_keys = {p.key for p in configured_payers}
+            candidates = [a for a in owned if a.key not in payer_keys]
+            merchant = candidates[0] if candidates else None
+        payers = configured_payers or [a for a in owned if merchant is None or a.key != merchant.key]
+        if merchant is None or not payers:
             raise OBPError(
                 f"the sandbox user owns {len(owned)} account(s); at least 2 are needed (payer and merchant). "
                 "Run `fraud-redteam obp-setup` or set OBP_PAYER_ACCOUNTS / OBP_MERCHANT_ACCOUNT."
             )
-        self._merchant = parse(self.settings.merchant_account) if self.settings.merchant_account else owned[0]
-        self._payers = [a for a in owned if a.key != self._merchant.key]
+        self._merchant, self._payers = merchant, payers
 
     def payer_for(self, account_number: str) -> OBPAccount:
         assert self._payers
@@ -234,7 +289,16 @@ class OBPRail(SettlementRail):
         return self._payers[idx]
 
     async def settle(self, req: SettlementRequest) -> SettlementResult:
-        await self._resolve_accounts()
+        await self._prepare()
+        assert self._merchant is not None
+        try:
+            return await self._settle(req)
+        except OBPAuthError as exc:
+            # re-login after a 401 was refused: the credentials stopped working mid-run
+            self._disable(exc)
+            raise
+
+    async def _settle(self, req: SettlementRequest) -> SettlementResult:
         assert self._merchant is not None
         payer = self.payer_for(req.bank.account_number if req.bank else req.payment_id)
         amount = f"{req.amount_minor / 100:.2f}"
@@ -243,9 +307,7 @@ class OBPRail(SettlementRail):
         detail: dict[str, Any] = {"payer": payer.key, "payee": self._merchant.key, "type": self.settings.transaction_request_type}
         if "_error" in tr:
             detail.update(http_status=tr["_http_status"], error=tr["_error"])
-            # 4xx from OBP (e.g. insufficient funds, limits) = the rail refused the payment
-            status = "rail_declined" if 400 <= tr["_http_status"] < 500 else "error"
-            return SettlementResult(rail="obp", status=status, live=True, detail=detail)
+            return SettlementResult(rail="obp", status=_failure_status(tr["_http_status"]), live=True, detail=detail)
         tr_id = tr.get("id")
         obp_status = tr.get("status")
         detail.update(obp_status=obp_status, transaction_ids=tr.get("transaction_ids"))
@@ -255,8 +317,8 @@ class OBPRail(SettlementRail):
             detail["challenge_required"] = True
             answered = await self.api.answer_challenge(payer, tr_id, challenge_id)
             if "_error" in answered:
-                detail.update(challenge_error=answered["_error"])
-                return SettlementResult(rail="obp", status="rail_declined", ref=tr_id, live=True, detail=detail)
+                detail.update(challenge_http_status=answered["_http_status"], challenge_error=answered["_error"])
+                return SettlementResult(rail="obp", status=_failure_status(answered["_http_status"]), ref=tr_id, live=True, detail=detail)
             obp_status = answered.get("status", obp_status)
             detail.update(obp_status=obp_status, transaction_ids=answered.get("transaction_ids"))
         if obp_status == "COMPLETED":
