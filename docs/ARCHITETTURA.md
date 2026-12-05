@@ -297,4 +297,23 @@ Quella proposta nella specifica, con tre aggiunte: `src/fraud_redteam/models.py`
 
 ## 12. Dubbi e scelte aperte
 
-Vedi il messaggio in chat: sono le decisioni che servono prima di scrivere codice.
+Servono un sì o un no prima di scrivere codice:
+
+1. **Stripe oggi, non in fase 3.** Adapter `targets/stripe_test.py` verso Stripe test mode: solo PaymentMethod di test pubblicati (`pm_card_*`), chiave obbligatoriamente `sk_test_`/`rk_test_`, `api.stripe.com` in allowlist, al massimo ~25 pagamenti per run. Devia da "una fase alla volta".
+2. **Esito 3DS estratto dal simulatore** (D5) invece che dal mock, per non inviare la ground truth al target.
+3. **Simulazione dell'emittente** (D9), non prevista dalla specifica.
+4. **Account preesistenti**: l'orchestratore li crea prima del run con data retrodatata (`account_age_days`), altrimenti ogni cliente risulta "nuovo".
+5. **Chiamata a Claude (fase 2)**: è una seconda uscita di rete; serve `api.anthropic.com` in una allowlist separata.
+6. **Tagli per oggi**: login, cambio indirizzo, chargeback, agente adattivo, inferenza delle regole e coordinamento restano fuori; solo trasporto in-process; report anche in HTML.
+
+## 13. Correzioni dalla revisione (da applicare nel codice)
+
+- `FinalStatus.ISSUER_DECLINED` e `COMPLETED`. Detection, falsi positivi, precision e time-to-detect contano solo i blocchi dell'antifrode (`declined`, `held_for_review`, `challenge_failed`) sulle righe di pagamento; rifiuti dell'emittente, errori e dry-run sono esclusi. Gli agenti legittimi ricevono solo carte vive.
+- Regole mancanti: `velocity_ip_1h`, `velocity_account_24h`, `cards_per_account`; `bin_blocklist` con `score: 100` al posto di `action: decline`; un secondo livello di velocity con score ≥ 80.
+- Semantica delle regole: una regola scatta quando i tentativi (tutti gli esiti, quello corrente incluso) nella finestra `(t - window, t]` superano `max_count`; `geo_mismatch` con `pairs` espliciti; `decline_rate` conta solo i rifiuti dell'emittente; a parità di score vince l'ordine nel file.
+- `safety` costruisce l'unico client HTTP e lo inietta negli adapter; allowlist per `scheme://host:port`; i 422 del mock non riportano l'input; le risposte sono ripulite da sequenze di 12–19 cifre prima dell'audit.
+- `run_id` fuori dall'RNG del seed (timestamp + suffisso); chiavi composte `(run_id, seq)`; `idempotency_key = run_id-seq`; `runs.rules_json` con il ruleset completo.
+- Flussi RNG separati per agente (`resources`, `behaviour`, `3ds`); probabilità di superare il 3DS nei parametri della persona; IP e PAN assegnati senza ripetizioni.
+- `Pay.identity_ref`; `Outcome` con decisione opzionale per le azioni che non sono pagamenti; `Observation.history` con gli ultimi N tentativi; `Agent.strategy`.
+- `inferred_rules.conditions_json` al posto di `dimension/operator/value`.
+- Toolchain: solo `uv run` con Python 3.12 (già installato da uv), file sempre in `encoding="utf-8"`.
