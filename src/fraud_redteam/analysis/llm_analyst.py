@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -76,6 +77,8 @@ when several identities are linked together), instead of forcing a rule with hig
 
 Write every text field in Italian, in plain language for a bank risk team.
 
+If the message contains "your_previous_proposal" and "verification", this is a second round: your previous rules were applied and the same scenario was re-run. "verification" shows the metrics before and after, and which reason codes stopped legitimate customers (legit_blocked_or_challenged_by_reason) and fraud. Revise the whole set: keep the rules that closed gaps cheaply, loosen or drop the ones that stopped legitimate customers, and aim to keep the gaps closed while bringing legitimate challenges and false positives back near their values before your rules. Return the complete revised set, not only the changes.
+
 """ + RULE_TYPES_HELP
 
 
@@ -131,7 +134,10 @@ class AnalystOutput(BaseModel):
 
 def to_rule(p: RuleProposal, taken_ids: set[str]) -> dict[str, Any]:
     """Convert a flat proposal to an engine rule dict and validate it. Raises ValueError."""
-    base_id = "ai_" + (re.sub(r"[^a-z0-9_]+", "_", p.id.lower()).strip("_") or "rule")
+    slug = re.sub(r"[^a-z0-9_]+", "_", p.id.lower()).strip("_")
+    while slug.startswith("ai_"):  # a revised rule keeps its id: do not stack the prefix
+        slug = slug[3:]
+    base_id = "ai_" + (slug or "rule")
     rule_id, n = base_id, 2
     while rule_id in taken_ids:
         rule_id, n = f"{base_id}_{n}", n + 1
@@ -300,8 +306,56 @@ async def ask_claude(
     }
 
 
-async def analyze_report(report: dict[str, Any], **kwargs: Any) -> AnalystResult:
-    output, usage = await ask_claude(build_input(report), **kwargs)
+def reason_breakdown(db_path: Path, run_id: str) -> dict[str, dict[str, int]]:
+    """Reason codes of the payments the engine did not simply approve, split by ground truth."""
+    out: dict[str, dict[str, int]] = {"legit_blocked_or_challenged_by_reason": {}, "fraud_stopped_by_reason": {}}
+    with sqlite3.connect(db_path) as db:
+        rows = db.execute(
+            "SELECT is_fraud, reason_code, COUNT(*) FROM transactions WHERE run_id = ? AND action_kind = 'pay' "
+            "AND decision IS NOT NULL AND decision != 'approve' GROUP BY is_fraud, reason_code",
+            (run_id,),
+        ).fetchall()
+    for is_fraud, reason, n in rows:
+        key = "fraud_stopped_by_reason" if is_fraud else "legit_blocked_or_challenged_by_reason"
+        out[key][str(reason)] = int(n)
+    return out
+
+
+def feedback_payload(report: dict[str, Any], previous: AnalystResult, verification: dict[str, Any], breakdown: dict[str, Any]) -> dict[str, Any]:
+    def m(x: dict[str, Any]) -> dict[str, Any]:
+        return {k: x.get(k) for k in ("detection_rate", "false_positive_rate", "legit_challenge_rate", "fraud_approved_count", "simulated_loss_minor")}
+
+    return {
+        **build_input(report),
+        "your_previous_proposal": {
+            "rules": previous.accepted_rules,
+            "rejected_as_invalid": [{"id": i, "reason": r} for i, r in previous.rejected_rules],
+        },
+        "verification": {
+            "before": m(verification["before"]),
+            "after_your_rules": m(verification["after"]),
+            "gaps_closed": verification["closed"],
+            "gaps_new": verification["new"],
+            "gaps_still_open": verification["persistent"],
+            "verdict": verification["verdict"],
+            **breakdown,
+        },
+    }
+
+
+def tradeoff(verification: dict[str, Any] | None) -> float:
+    """Higher is better: detection gained minus the cost put on legitimate customers."""
+    if not verification:
+        return float("-inf")
+    b, a = verification["before"], verification["after"]
+    det = (a["detection_rate"] or 0) - (b["detection_rate"] or 0)
+    fp = (a["false_positive_rate"] or 0) - (b["false_positive_rate"] or 0)
+    friction = (a.get("legit_challenge_rate") or 0) - (b.get("legit_challenge_rate") or 0)
+    return det - 3 * max(fp, 0) - 1 * max(friction, 0)
+
+
+async def analyze_report(report: dict[str, Any], payload: dict[str, Any] | None = None, **kwargs: Any) -> AnalystResult:
+    output, usage = await ask_claude(payload or build_input(report), **kwargs)
     taken = {r["id"] for r in (report["run"].get("rules") or {}).get("rules", [])}
     result = AnalystResult(output=output, usage=usage, model=kwargs.get("model", DEFAULT_MODEL))
     for proposal in output.proposed_rules:
@@ -417,3 +471,22 @@ def verdict(before: dict[str, Any], after: dict[str, Any], closed: int, new: int
     if new:
         return f"miglioramento con {new} nuovi varchi da controllare"
     return f"miglioramento: detection +{det_up * 100:.1f} punti, falsi positivi invariati"
+
+
+def render_rounds(report: dict[str, Any], rounds: list[tuple[AnalystResult, dict[str, Any] | None]], chosen: int) -> str:
+    """One document for every round; the chosen round is the best detection / customer-cost trade-off."""
+    if len(rounds) == 1:
+        return render_markdown(report, rounds[0][0], rounds[0][1])
+    parts = [
+        f"# Analisi di Claude — run `{report['run']['run_id']}`",
+        "",
+        f"{len(rounds)} giri: dopo ogni verifica Claude ha ricevuto i risultati (quali regole hanno fermato clienti "
+        f"legittimi) e ha rivisto le proprie regole. **Regole scelte: giro {chosen}** (miglior compromesso tra frodi "
+        "bloccate e costo per i clienti legittimi), in `proposed_rules.yaml`.",
+        "",
+    ]
+    for n, (result, verification) in enumerate(rounds, start=1):
+        body = render_markdown(report, result, verification).split("\n")
+        body[0] = f"## Giro {n}" + (" (scelto)" if n == chosen else "")
+        parts += [line.replace("## ", "### ", 1) if line.startswith("## ") else line for line in body] + [""]
+    return "\n".join(parts)

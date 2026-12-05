@@ -162,3 +162,44 @@ def test_verdict_flags_false_positive_increase() -> None:
     assert la.verdict(before, {"detection_rate": 0.7, "false_positive_rate": 0.01}, 3, 0).startswith("miglioramento")
     friction = la.verdict({**before, "legit_challenge_rate": 0.03}, {"detection_rate": 0.7, "false_positive_rate": 0.01, "legit_challenge_rate": 0.29}, 3, 0)
     assert "3DS" in friction and "da rivedere" in friction
+
+
+def test_revised_rule_ids_do_not_stack_the_prefix() -> None:
+    assert la.to_rule(la.RuleProposal.model_validate(proposal(id="ai_ai_velocity")), set())["id"] == "ai_velocity"
+
+
+def verification(det: float, fp: float, friction: float) -> dict[str, Any]:
+    before = {"detection_rate": 0.5, "false_positive_rate": 0.01, "legit_challenge_rate": 0.03, "fraud_approved_count": 10, "simulated_loss_minor": 1000}
+    after = {"detection_rate": det, "false_positive_rate": fp, "legit_challenge_rate": friction, "fraud_approved_count": 5, "simulated_loss_minor": 500}
+    return {"run_id": "r2", "before": before, "after": after, "closed": 3, "new": 0, "persistent": 1, "verdict": la.verdict(before, after, 3, 0)}
+
+
+def test_tradeoff_prefers_the_round_that_spares_legitimate_customers() -> None:
+    noisy = verification(0.64, 0.016, 0.157)
+    clean = verification(0.637, 0.01, 0.03)
+    assert la.tradeoff(clean) > la.tradeoff(noisy)
+    assert la.tradeoff(None) == float("-inf")
+
+
+async def test_feedback_payload_and_rounds_document(tmp_path) -> None:
+    import sqlite3
+
+    db = tmp_path / "redteam.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE transactions (run_id TEXT, action_kind TEXT, is_fraud BOOLEAN, decision TEXT, reason_code TEXT)")
+        conn.executemany(
+            "INSERT INTO transactions VALUES (?, 'pay', ?, ?, ?)",
+            [("r2", 0, "challenge_3ds", "AI_GEO"), ("r2", 0, "approve", "OK"), ("r2", 1, "decline", "AI_VELOCITY_CARD")],
+        )
+    breakdown = la.reason_breakdown(db, "r2")
+    assert breakdown == {"legit_blocked_or_challenged_by_reason": {"AI_GEO": 1}, "fraud_stopped_by_reason": {"AI_VELOCITY_CARD": 1}}
+    first = await la.analyze_report(report(), client=fake_client(output(proposal())))
+    ver = verification(0.64, 0.016, 0.157)
+    payload = la.feedback_payload(report(), first, ver, breakdown)
+    assert payload["your_previous_proposal"]["rules"][0]["id"] == "ai_card_velocity_1h"
+    assert payload["verification"]["legit_blocked_or_challenged_by_reason"] == {"AI_GEO": 1}
+    client = fake_client(output(proposal()))
+    second = await la.analyze_report(report(), payload=payload, client=client)
+    assert "your_previous_proposal" in json.loads(client.messages.calls[0]["messages"][0]["content"])
+    md = la.render_rounds(report(), [(first, ver), (second, verification(0.637, 0.01, 0.03))], chosen=2)
+    assert "## Giro 2 (scelto)" in md and "### Verifica automatica" in md

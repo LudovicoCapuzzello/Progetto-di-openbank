@@ -177,11 +177,12 @@ def analyze(
     model: Annotated[str, typer.Option("--model", help="Claude model of the analyst")] = "claude-haiku-5-5",
     effort: Annotated[str, typer.Option("--effort", help="low | medium | high")] = "medium",
     max_tokens: Annotated[int, typer.Option("--max-tokens")] = 16000,
+    rounds: Annotated[int, typer.Option("--rounds", min=1, max=4, help="Rounds: after each verification Claude revises its rules")] = 2,
     verify: Annotated[bool, typer.Option("--verify/--no-verify", help="Re-run the scenario offline with the proposed rules and compare")] = True,
     scenario: Annotated[Path | None, typer.Option("--scenario", help="Scenario to re-run (default: the one of the run)", exists=True, dir_okay=False)] = None,
     runs_root: RunsRoot = Path("runs"),
 ) -> None:
-    """Claude as defensive analyst: explains the gaps of a run, proposes rules, verifies them."""
+    """Claude as defensive analyst: explains the gaps of a run, proposes rules, verifies and revises them."""
     import yaml
 
     from fraud_redteam.analysis import llm_analyst as la
@@ -196,58 +197,74 @@ def analyze(
     rid = report_data["run"]["run_id"]
     out_dir = Path(runs_root) / rid / "analyst"
     out_dir.mkdir(parents=True, exist_ok=True)
-    typer.echo(f"Analyst: {model} on run {rid} ({len(report_data.get('findings', []))} findings)")
+    scenario_path = scenario or _scenario_file_of(Path(runs_root) / rid)
+    if verify and (scenario_path is None or not Path(scenario_path).exists()):
+        typer.echo("WARNING: scenario file of the run not found, verification skipped (use --scenario)", err=True)
+        verify = False
+    typer.echo(f"Analyst: {model} on run {rid} ({len(report_data.get('findings', []))} findings), up to {rounds} round(s)")
 
-    async def _go() -> tuple[Any, dict[str, Any] | None]:
-        result = await la.analyze_report(report_data, model=model, effort=effort, max_tokens=max_tokens)
-        verification = None
-        if verify and result.accepted_rules:
-            ruleset_path = out_dir / "proposed_rules.yaml"
-            ruleset_path.write_text(
-                yaml.safe_dump(la.proposed_ruleset(report_data, result.accepted_rules), sort_keys=False, allow_unicode=True),
-                encoding="utf-8",
-            )
-            scenario_path = scenario or _scenario_file_of(Path(runs_root) / rid)
-            if scenario_path is None or not Path(scenario_path).exists():
-                typer.echo("WARNING: scenario file of the run not found, verification skipped (use --scenario)", err=True)
-                return result, None
-            rerun = await run_scenario(Path(scenario_path), runs_root=runs_root, offline=True, rules_override=ruleset_path)
-            if rerun.metrics is None:
-                typer.echo(f"WARNING: verification run {rerun.run_id} produced no metrics ({rerun.status})", err=True)
-                return result, None
-            cmp, _ = compare_runs(rid, rerun.run_id, runs_root)
-            counts = {s: sum(1 for f in cmp.findings if f.state == s) for s in ("closed", "new", "persistent")}
-            before = report_data["metrics_overall"]
-            after = rerun.metrics.model_dump(mode="json")
-            verification = {
-                "run_id": rerun.run_id,
-                "before": before,
-                "after": after,
-                **counts,
-                "verdict": la.verdict(before, after, counts["closed"], counts["new"]),
-            }
-        return result, verification
+    def _ruleset_file(result: Any, n: int) -> Path:
+        path = out_dir / f"proposed_rules_round{n}.yaml"
+        path.write_text(
+            yaml.safe_dump(la.proposed_ruleset(report_data, result.accepted_rules), sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        return path
+
+    async def _verify(result: Any, n: int) -> dict[str, Any] | None:
+        rerun = await run_scenario(Path(scenario_path), runs_root=runs_root, offline=True, rules_override=_ruleset_file(result, n))
+        if rerun.metrics is None:
+            typer.echo(f"WARNING: verification run {rerun.run_id} produced no metrics ({rerun.status})", err=True)
+            return None
+        cmp, _ = compare_runs(rid, rerun.run_id, runs_root)
+        counts = {s: sum(1 for f in cmp.findings if f.state == s) for s in ("closed", "new", "persistent")}
+        before = report_data["metrics_overall"]
+        after = rerun.metrics.model_dump(mode="json")
+        return {"run_id": rerun.run_id, "before": before, "after": after, **counts,
+                "verdict": la.verdict(before, after, counts["closed"], counts["new"])}
+
+    async def _go() -> list[tuple[Any, dict[str, Any] | None]]:
+        done: list[tuple[Any, dict[str, Any] | None]] = []
+        payload = None
+        for n in range(1, rounds + 1):
+            result = await la.analyze_report(report_data, payload=payload, model=model, effort=effort, max_tokens=max_tokens)
+            verification = await _verify(result, n) if verify and result.accepted_rules else None
+            done.append((result, verification))
+            _echo_round(n, result, verification)
+            if verification is None or verification["verdict"].startswith("miglioramento"):
+                break
+            breakdown = la.reason_breakdown(Path(runs_root) / "redteam.sqlite", verification["run_id"])
+            payload = la.feedback_payload(report_data, result, verification, breakdown)
+        return done
 
     try:
-        result, verification = asyncio.run(_go())
+        done = asyncio.run(_go())
     except la.AnalystError as exc:
         _fail(str(exc))
         return
 
-    if not verify and result.accepted_rules:
+    best_n = max(range(len(done)), key=lambda i: la.tradeoff(done[i][1])) + 1 if verify else len(done)
+    best, best_ver = done[best_n - 1]
+    if best.accepted_rules:
         (out_dir / "proposed_rules.yaml").write_text(
-            yaml.safe_dump(la.proposed_ruleset(report_data, result.accepted_rules), sort_keys=False, allow_unicode=True),
+            yaml.safe_dump(la.proposed_ruleset(report_data, best.accepted_rules), sort_keys=False, allow_unicode=True),
             encoding="utf-8",
         )
     (out_dir / "analyst.json").write_text(
         json.dumps(
             {
-                "model": result.model,
-                "usage": result.usage,
-                "output": result.output.model_dump(mode="json"),
-                "accepted_rules": result.accepted_rules,
-                "rejected_rules": result.rejected_rules,
-                "verification": verification,
+                "model": model,
+                "chosen_round": best_n,
+                "rounds": [
+                    {
+                        "usage": r.usage,
+                        "output": r.output.model_dump(mode="json"),
+                        "accepted_rules": r.accepted_rules,
+                        "rejected_rules": r.rejected_rules,
+                        "verification": v,
+                    }
+                    for r, v in done
+                ],
             },
             ensure_ascii=False,
             indent=2,
@@ -255,10 +272,15 @@ def analyze(
         ),
         encoding="utf-8",
     )
-    (out_dir / "analyst.md").write_text(la.render_markdown(report_data, result, verification), encoding="utf-8")
+    (out_dir / "analyst.md").write_text(la.render_rounds(report_data, done, best_n), encoding="utf-8")
+    typer.echo(f"Chosen: round {best_n}" + (f" ({best_ver['verdict']})" if best_ver else ""))
+    typer.echo(f"Analysis: {out_dir / 'analyst.md'}")
 
-    typer.echo(result.output.summary)
-    typer.echo(f"Rules proposed: {len(result.accepted_rules)} valid, {len(result.rejected_rules)} rejected")
+
+def _echo_round(n: int, result: Any, verification: dict[str, Any] | None) -> None:
+    typer.echo(f"--- round {n}: {len(result.accepted_rules)} valid rules, {len(result.rejected_rules)} rejected")
+    if n == 1:
+        typer.echo(result.output.summary)
     for rule in result.accepted_rules:
         typer.echo(f"  + {rule['id']} ({rule['type']})")
     for rule_id, why in result.rejected_rules:
@@ -266,13 +288,13 @@ def analyze(
     if verification:
         b, a = verification["before"], verification["after"]
         typer.echo(
-            f"Verification run {verification['run_id']}: detection {_pct(b['detection_rate'])} -> {_pct(a['detection_rate'])},"
+            f"  verification {verification['run_id']}: detection {_pct(b['detection_rate'])} -> {_pct(a['detection_rate'])},"
             f" false positives {_pct(b['false_positive_rate'])} -> {_pct(a['false_positive_rate'])},"
+            f" legit in 3DS {_pct(b['legit_challenge_rate'])} -> {_pct(a['legit_challenge_rate'])},"
             f" loss EUR {b['simulated_loss_minor'] / 100:.2f} -> {a['simulated_loss_minor'] / 100:.2f};"
-            f" gaps closed {verification['closed']}, new {verification['new']}, persistent {verification['persistent']}"
+            f" gaps closed {verification['closed']}, new {verification['new']}, open {verification['persistent']}"
         )
-        typer.echo(f"Verdict: {verification['verdict']}")
-    typer.echo(f"Analysis: {out_dir / 'analyst.md'}")
+        typer.echo(f"  verdict: {verification['verdict']}")
 
 
 @app.command()

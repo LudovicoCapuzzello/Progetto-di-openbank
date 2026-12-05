@@ -17,7 +17,7 @@ Ambiente: Windows 11, Python 3.13.12 (Miniconda) in `.venv`, dipendenze alle ste
 ## 1. Test automatici
 
 `pytest`: **246 passati, 1 saltato** (il controllo live su Stripe, che si attiva a mano). Nessun errore.
-Dopo le modifiche del terzo giro (analista e gestione dei rifiuti): **256 passati, 1 saltato**.
+Dopo le modifiche del terzo giro (analista e gestione dei rifiuti): **256 passati, 1 saltato**. Dopo il quarto giro (commercio agentico, analista a più giri): **292 passati, 1 saltato**.
 
 ## 2. Demo offline (`demo.yaml`, 7 giorni simulati)
 
@@ -105,6 +105,27 @@ Lettura: Claude trova regole che chiudono molti varchi, ma tende a essere troppo
 
 Analisi complete in `runs/<run_id>/analyst/analyst.md` (cartella non versionata).
 
+### 3d. Quarto giro: commercio agentico e secondo giro dell'analista
+
+**Umano o agente AI** (scenario `agentic.yaml`: 12 clienti abituali, 3 viaggiatori, 3 clienti nuovi, 8 agenti AI legittimi con mandato firmato, 5 agenti AI dirottati, 2 bot di checkout non dichiarati; 7 giorni simulati):
+
+| Ruleset | Frodi fermate | Falsi positivi | Perdita | Soglie attese |
+|---|---:|---:|---:|---|
+| `fraud_rules_hardened.yaml` (non sa degli agenti) | 45,8% | 0,6% | 9.084 € | fallite |
+| `fraud_rules_agentic_naive.yaml` (anti-bot ingenua) | 100% | 50,6% (tutti gli agenti AI legittimi) | 0 € | fallite |
+| `fraud_rules_agentic.yaml` (mandati firmati) | **100%** | **0,6%** | **0 €** | **superate** |
+
+Con il ruleset che non sa degli agenti, gli agenti dirottati passano all'85% (perdita 7.747 €): i loro pagamenti sembrano normali, e solo il mandato dice che non sono autorizzati.
+
+**Secondo giro dell'analista** (`analyze --rounds 3` sul run demo con ruleset base; si è fermato al giro 2 perché l'esito era già "miglioramento"):
+
+| Giro | Regole | Frodi fermate | Falsi positivi | Clienti onesti in 3DS | Perdita | Varchi chiusi | Esito |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | 6 | 63,7% | 1,6% | 15,7% | 1.123 € | 11 | da rivedere |
+| 2 (scelto) | 5 | 63,7% | 1,0% | 3,1% | 1.123 € | 11 | miglioramento |
+
+Al giro 2 Claude ha tolto la regola sulle incoerenze tra IP e spedizione, che fermava i clienti legittimi, e ha tenuto le altre. Durata 73 secondi.
+
 ## 4. Scenario live in modalità offline (`live-demo.yaml --offline`)
 
 51 pagamenti, detection rate 50%, falsi positivi 0%, soglie attese superate. Nessuna chiamata a Stripe o OBP.
@@ -141,4 +162,4 @@ Comandi da lanciare quando le chiavi ci sono:
 1. Low-and-slow non rilevato (vedi sopra): limite del motore a regole, da presentare come roadmap.
 2. Clienti nuovi: 16,7% di falsi positivi (2 su 12: un pagamento da 251 € messo in revisione e un 3DS non superato). È invariato tra i due ruleset.
 3. ~~Haiku rifiuta il ruolo di attaccante~~ Risolto (vedi 3c): Claude ora fa l'analista, e i rifiuti dell'agente sperimentale fermano l'agente. Resta da fare: le regole proposte da Claude alzano troppo i clienti onesti in 3DS, quindi vanno calibrate (per esempio chiedendo all'analista un secondo giro con il risultato della verifica).
-4. La domanda 3 della challenge (distinguere umano e agente AI) non è ancora coperta.
+4. ~~La domanda 3 della challenge non è coperta~~ Risolto (vedi 3d): segnali agentici, regole `automation` e `agent_mandate`, scenario `agentic.yaml`.

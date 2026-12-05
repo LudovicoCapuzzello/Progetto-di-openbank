@@ -186,6 +186,22 @@ class ResourceRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+Actor = Literal["human", "ai_agent"]
+
+
+class Mandate(BaseModel):
+    """What a user authorised an AI shopping agent to do, signed by a trust anchor.
+
+    In the simulation the signature is an HMAC from fraud_redteam.agentic (a simulated agent
+    registry); in production this role is played by network agent tokens or signed mandates.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    agent_id: str
+    max_amount_eur: float = Field(gt=0)  # per payment
+    signature: str
+
+
 class Pay(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["pay"] = "pay"
@@ -199,6 +215,10 @@ class Pay(BaseModel):
     ip_ref: str
     account_ref: str | None = None  # merchant account; None = guest checkout
     shipping_country: str | None = None  # None = identity country
+    # Who is paying (agentic commerce). Humans leave these at their defaults.
+    actor: Actor = "human"  # declared by the client
+    session_seconds: float | None = None  # checkout page load -> submit; None = human-like default
+    mandate: Mandate | None = None  # AI agents acting for a user
 
 
 class CreateAccount(BaseModel):
@@ -264,6 +284,9 @@ class PaymentRequest(BaseModel):
     billing_address: Address
     shipping_address: Address
     timestamp: datetime  # simulated, UTC
+    actor: Actor = "human"  # declared client type: a person or an AI agent acting for one
+    session_seconds: float | None = None  # time from checkout page load to submit
+    mandate: Mandate | None = None  # signed authorisation of an AI agent
 
     def wire_json(self) -> dict[str, Any]:
         """The JSON body actually sent to the target (PAN revealed)."""

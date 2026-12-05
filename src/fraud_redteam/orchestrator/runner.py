@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from fraud_redteam.agents.base import Agent, AgentContext
 from fraud_redteam.collector.store import Collector
+from fraud_redteam.agentic import human_session_seconds
 from fraud_redteam.models import (
     BLOCKED_BY_ENGINE,
     EXCLUDED_FROM_METRICS,
@@ -447,6 +448,13 @@ class _Run:
             billing_address=identity.address,
             shipping_address=shipping,
             timestamp=at,
+            actor=action.actor,
+            session_seconds=(
+                action.session_seconds
+                if action.session_seconds is not None
+                else human_session_seconds(f"{self.seed}-{seq}")  # not run_id: same seed, same requests
+            ),
+            mandate=action.mandate,
         )
 
         initial: PaymentResponse | None = None

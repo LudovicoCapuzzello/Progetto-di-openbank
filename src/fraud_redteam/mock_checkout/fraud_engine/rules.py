@@ -112,6 +112,36 @@ class SequentialCardsRule(_RuleBase):
     score: float
 
 
+class AutomationRule(_RuleBase):
+    """Undeclared automation: the checkout was submitted faster than a person can fill it.
+
+    Fires when session_seconds < max_session_seconds, unless the payment comes from an AI agent
+    with a verified mandate (declared automation is handled by agent_mandate) and
+    exempt_verified_agents is true.
+    """
+
+    type: Literal["automation"]
+    max_session_seconds: float = Field(gt=0)
+    score: float
+    exempt_verified_agents: bool = True  # False = naive bot rule that also hits legitimate agents
+
+
+class AgentMandateRule(_RuleBase):
+    """Payments declared as made by an AI agent on behalf of a user.
+
+    - no mandate or a signature that does not verify -> unverified_score (reason <code>_UNVERIFIED)
+    - verified, amount above the mandate's per-payment limit -> over_mandate_score (<code>_OVER_MANDATE)
+    - verified and within the mandate -> trusted_score (<code>_TRUSTED); usually negative, so that
+      an agent that cannot complete a 3DS challenge is not sent to one for a payment its user
+      already authorised.
+    """
+
+    type: Literal["agent_mandate"]
+    unverified_score: float
+    over_mandate_score: float
+    trusted_score: float = 0.0
+
+
 Rule = Annotated[
     VelocityRule
     | AmountThresholdRule
@@ -119,7 +149,9 @@ Rule = Annotated[
     | DistinctCountRule
     | DeclineRateRule
     | BinBlocklistRule
-    | SequentialCardsRule,
+    | SequentialCardsRule
+    | AutomationRule
+    | AgentMandateRule,
     Field(discriminator="type"),
 ]
 

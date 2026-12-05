@@ -332,3 +332,21 @@ Il sistema sotto test resta il nostro mock checkout con il fraud engine. Quando 
 - Ogni scenario dichiara `settlement.<rail>.enabled` e `max_live_calls`: oltre il limite si passa alla rail simulata, così i run lunghi non generano centinaia di chiamate verso le sandbox.
 - Il report elenca le chiamate live (id PaymentIntent, id transaction request OBP, stato) e per ogni finding indica la regola Radar e il controllo OBP equivalenti (limiti per controparte, soglia di challenge).
 - La ground truth non arriva mai alle rail: la scelta del token Stripe e del conto OBP dipende solo da proprietà della carta o del conto.
+
+## 15. Commercio agentico e analista Claude (5 dicembre)
+
+**Umano o agente AI.** Ogni pagamento porta tre segnali in più (`PaymentRequest.actor`, `session_seconds`, `mandate`), definiti in `models.py` e prodotti dagli agenti. Il modulo `agentic.py` firma e verifica i mandati con un HMAC su un registro simulato. Il motore ha due tipi di regola nuovi:
+- `automation`: checkout più veloce di `max_session_seconds` da un client che non è un agente verificato. Con `exempt_verified_agents: false` diventa la versione ingenua, usata solo per il confronto;
+- `agent_mandate`: mandato assente o firma non valida (`_UNVERIFIED`), importo oltre il limite (`_OVER_MANDATE`), oppure agente verificato entro il limite (`_TRUSTED`, punteggio negativo). Il punteggio totale resta nell'intervallo [0, 100].
+
+Agenti nuovi: `benign_ai_shopper`, `rogue_ai_agent` (`overspend`, `forged`), `checkout_bot`. Ruleset: `fraud_rules_agentic.yaml` e `fraud_rules_agentic_naive.yaml`. Scenario: `agentic.yaml`. Gli agenti che non impostano `session_seconds` ricevono un tempo "umano" derivato da un hash di seed e numero di sequenza, così gli scenari esistenti consumano gli stessi numeri casuali e danno gli stessi risultati di prima.
+
+**Analista Claude** (`analysis/llm_analyst.py`, comando `analyze`):
+1. una chiamata con structured outputs restituisce sintesi, spiegazione dei varchi, regole in uno schema piatto e rischi residui;
+2. le regole vengono convertite nei tipi del motore e validate con i suoi modelli pydantic;
+3. il ruleset proposto viene verificato rilanciando lo scenario offline, e i due run vengono confrontati con `compare_runs`;
+4. se l'esito chiede una revisione, il giro successivo riceve le regole precedenti, le metriche prima e dopo, e i reason code che hanno fermato clienti legittimi.
+
+Viene scelto il giro con il miglior compromesso (`tradeoff`). Il client HTTP passa dall'allowlist di `safety`.
+
+**Claude non è l'attaccante.** Il 5 dicembre Claude Haiku, usato come attaccante (`adaptive_llm`), ha rifiutato di massimizzare le frodi approvate. Il rifiuto ora ha un campo esplicito (`declined`) che ferma l'agente; l'attacco adattivo resta al bandit.
