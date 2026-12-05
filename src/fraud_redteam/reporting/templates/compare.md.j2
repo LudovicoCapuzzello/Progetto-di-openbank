@@ -1,0 +1,37 @@
+# Fraud Red Team — confronto `{{ cmp.run_a }}` → `{{ cmp.run_b }}`
+
+**{{ headline }}**
+
+Prima (A): `{{ cmp.run_a }}` ({{ a.run.scenario_id }}) · Dopo (B): `{{ cmp.run_b }}` ({{ b.run.scenario_id }}) · {{ counts.closed }} chiusi, {{ counts.new }} nuovi, {{ counts.persistent }} persistenti
+
+## Indicatori principali
+
+| Metrica | Prima (A) | Dopo (B) | Delta (B − A) |
+|---|---:|---:|---:|
+{% for name in ["detection_rate", "false_positive_rate", "legit_challenge_rate", "end_to_end_block_rate"] %}
+| {{ name|metric }} | {{ a.metrics_overall[name]|pct }} | {{ b.metrics_overall[name]|pct }} | {{ cmp.metric_deltas.overall[name]|delta(name) }} |
+{% endfor %}
+| Perdita simulata | € {{ a.metrics_overall.simulated_loss_minor|eur }} | € {{ b.metrics_overall.simulated_loss_minor|eur }} | € {{ cmp.metric_deltas.overall.simulated_loss_minor|delta("simulated_loss_minor") }} |
+
+## Finding
+
+{% if cmp.findings %}
+| Stato | Finding | Chiave |
+|---|---|---|
+{% for i in cmp.findings %}
+| {{ {"closed": "CHIUSO", "new": "NUOVO", "persistent": "PERSISTENTE"}[i.state] }} | {{ i.title }} | `{{ i.finding_key }}` |
+{% endfor %}
+{% else %}
+Nessun finding in nessuno dei due run.
+{% endif %}
+
+## Delta delle metriche per scenario (B − A)
+
+| Metrica |{% for scope in cmp.metric_deltas %} {{ "Totale" if scope == "overall" else scope }} |{% endfor %}
+
+|---|{% for scope in cmp.metric_deltas %}---:|{% endfor %}
+
+{% for name in metric_names %}
+| {{ name|metric }} |{% for scope, row in cmp.metric_deltas.items() %} {{ row[name]|delta(name) }} |{% endfor %}
+
+{% endfor %}

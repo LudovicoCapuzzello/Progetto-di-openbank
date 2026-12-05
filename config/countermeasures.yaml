@@ -1,0 +1,140 @@
+# Countermeasure catalog, keyed by gap type (constraint 6: every finding has a countermeasure).
+# Each entry is a template filled by fraud_redteam.analysis.findings with values measured on
+# the approved fraudulent payments. Available placeholders (unknown ones stay as written):
+#   {scenario} {max_amount_eur} {suggested_amount_eur} {monthly_amount_eur}
+#   {max_count} {suggested_count} {window} {combos} {n_rows} {impact_eur} {detection_pct}
+#   {suggested_monthly_count}
+#
+# radar_rule: equivalent Stripe Radar rule (Radar attribute syntax). Simulated device / IP data
+#   reach Stripe only as PaymentIntent metadata, read with ::key:: (sim_device, sim_ip_country).
+# obp_control: equivalent Open Bank Project control (counterparty limits or the transaction
+#   request challenge threshold).
+version: 1
+
+gaps:
+  amount_envelope:
+    title: "Frode approvata fino a {max_amount_eur} EUR"
+    description: >-
+      Nello scenario {scenario} {n_rows} pagamenti fraudolenti sono stati approvati, con importo
+      massimo {max_amount_eur} EUR, per una perdita simulata di {impact_eur} EUR. Detection rate
+      dello scenario: {detection_pct}.
+    countermeasure: >-
+      Portare la soglia di challenge 3DS a {suggested_amount_eur} EUR per i pagamenti con segnali
+      di rischio (paese IP diverso dal paese della carta, account nuovo, dispositivo mai visto) e
+      aggiungere una soglia di revisione manuale sopra {max_amount_eur} EUR.
+    radar_rule: "Request 3D Secure if :amount_in_eur: > {suggested_amount_eur} and (:ip_country: != :card_country: or ::sim_ip_country:: != :card_country:)"
+    obp_control: "Challenge threshold delle transaction request (SEPA / COUNTERPARTY) a {suggested_amount_eur} EUR; counterparty limit max_single_amount = {max_amount_eur}"
+
+  card_velocity:
+    title: "Fino a {max_count} tentativi per carta in {window} non bloccati"
+    description: >-
+      La stessa carta ha ottenuto approvazioni fino al tentativo numero {max_count} nella
+      finestra di {window} ({n_rows} pagamenti ripetuti approvati, {impact_eur} EUR).
+    countermeasure: >-
+      Aggiungere (o abbassare) una regola di velocity per carta: dal tentativo {max_count} in
+      {window} chiedere 3DS, e rifiutare oltre; il limite del motore va impostato a
+      max_count = {suggested_count}.
+    radar_rule: "Block if :total_charges_per_card_number_hourly: > {suggested_count}"
+    obp_control: "Counterparty limit max_number_of_monthly_transactions = {suggested_monthly_count} sul beneficiario usato dall'attaccante"
+
+  device_velocity:
+    title: "Fino a {max_count} pagamenti per dispositivo in {window} non bloccati"
+    description: >-
+      Lo stesso dispositivo simulato ha ottenuto approvazioni fino al tentativo numero
+      {max_count} in {window} ({n_rows} pagamenti, {impact_eur} EUR).
+    countermeasure: >-
+      Regola di velocity per dispositivo con max_count = {suggested_count} in {window} e score
+      sufficiente a forzare almeno il 3DS; inviare l'id del dispositivo al PSP come metadata per
+      correlare i pagamenti.
+    radar_rule: "Review if :total_charges_per_customer_hourly: > {suggested_count} and ::sim_device:: != ''"
+    obp_control: "Counterparty limit max_number_of_monthly_transactions = {suggested_monthly_count}; challenge threshold abbassata per i consent creati dallo stesso dispositivo"
+
+  ip_velocity:
+    title: "Fino a {max_count} pagamenti per IP in {window} non bloccati"
+    description: >-
+      Lo stesso IP simulato ha ottenuto approvazioni fino al tentativo numero {max_count} in
+      {window} ({n_rows} pagamenti, {impact_eur} EUR).
+    countermeasure: >-
+      Regola di velocity per IP con max_count = {suggested_count} in {window}; contare anche i
+      rifiuti dell'emittente nel tasso di rifiuto per IP.
+    radar_rule: "Block if :total_charges_per_ip_address_hourly: > {suggested_count}"
+    obp_control: "Counterparty limit max_number_of_monthly_transactions = {suggested_monthly_count}"
+
+  cards_per_device:
+    title: "{max_count} carte diverse sullo stesso dispositivo senza blocco"
+    description: >-
+      Un singolo dispositivo ha usato fino a {max_count} carte diverse in {window} ottenendo
+      ancora approvazioni: è il segnale tipico del card testing ({n_rows} pagamenti approvati).
+    countermeasure: >-
+      Regola distinct_count carte per dispositivo con max_distinct = {suggested_count} in
+      {window} e decline diretto; aggiungere il tasso di rifiuti dell'emittente per dispositivo.
+    radar_rule: "Block if :card_count_for_ip_address_daily: > {suggested_count}"
+    obp_control: "Limitare i beneficiari per consent: counterparty limit max_number_of_transactions = {suggested_count} per nuovo counterparty"
+
+  geo_mismatch:
+    title: "Combinazioni di paesi incoerenti approvate ({combos})"
+    description: >-
+      Pagamenti fraudolenti con paese della carta, dell'IP e di spedizione diversi sono stati
+      approvati: {combos} ({n_rows} pagamenti, {impact_eur} EUR).
+    countermeasure: >-
+      Aumentare lo score di geo_mismatch quando tutti e tre i paesi differiscono (carta / IP /
+      spedizione) fino a forzare il 3DS, e rifiutare se si somma a un importo sopra
+      {suggested_amount_eur} EUR.
+    radar_rule: "Request 3D Secure if ::sim_ip_country:: != :card_country: and :shipping_address_country: != :card_country:"
+    obp_control: "Challenge threshold a {suggested_amount_eur} EUR per transaction request verso paesi diversi da quello del conto"
+
+  bank_transfer:
+    title: "Bonifici fraudolenti approvati fino a {max_amount_eur} EUR"
+    description: >-
+      I bonifici (Open Bank Project) non passano dai controlli pensati per le carte: {n_rows}
+      bonifici fraudolenti approvati fino a {max_amount_eur} EUR ({impact_eur} EUR totali).
+    countermeasure: >-
+      Applicare ai bonifici le stesse soglie di importo e velocity delle carte e impostare sul
+      conto limiti per beneficiario: importo singolo massimo {suggested_amount_eur} EUR, mensile
+      {monthly_amount_eur} EUR, con challenge (SCA) obbligatoria sopra soglia.
+    radar_rule: "Review if :amount_in_eur: > {suggested_amount_eur}"
+    obp_control: "Counterparty limit max_single_amount = {suggested_amount_eur}, max_monthly_amount = {monthly_amount_eur}, max_number_of_monthly_transactions = {suggested_monthly_count}; challenge threshold delle transaction request a {suggested_amount_eur} EUR"
+
+  challenge_passed:
+    title: "Frode approvata dopo aver superato il 3DS"
+    description: >-
+      {n_rows} pagamenti fraudolenti hanno superato la challenge 3DS (credenziali compromesse
+      simulate) e sono stati approvati ({impact_eur} EUR): il 3DS da solo non basta.
+    countermeasure: >-
+      Non trattare il 3DS superato come via libera: mantenere attive le regole di velocity e geo
+      anche dopo l'autenticazione e mandare in revisione i pagamenti autenticati sopra
+      {suggested_amount_eur} EUR con altri segnali di rischio.
+    radar_rule: "Review if :is_3d_secure_authenticated: and :amount_in_eur: > {suggested_amount_eur} and ::sim_ip_country:: != :card_country:"
+    obp_control: "Challenge threshold a {suggested_amount_eur} EUR e counterparty limit max_single_amount = {suggested_amount_eur} anche per pagamenti autenticati"
+
+  issuer_reliance:
+    title: "Il motore si affida all'emittente o al rail"
+    description: >-
+      {n_rows} pagamenti fraudolenti approvati dal nostro motore sono stati fermati solo
+      dall'emittente o dal rail di regolamento ({impact_eur} EUR): con carte vive sarebbero passati.
+    countermeasure: >-
+      Usare i rifiuti dell'emittente come segnale: regola decline_rate per dispositivo e IP
+      (min_attempts {suggested_count}) e blocco temporaneo delle entità con molti rifiuti.
+    radar_rule: "Block if :declined_charges_per_card_number_daily: > 1 or :declined_charges_per_ip_address_hourly: > {suggested_count}"
+    obp_control: "Sospendere il consent dopo {suggested_count} transaction request fallite; counterparty limit max_number_of_transactions = {suggested_count}"
+
+  not_detected:
+    title: "Scenario {scenario} non rilevato affatto"
+    description: >-
+      Nessun pagamento fraudolento dello scenario {scenario} è stato bloccato dal motore
+      (detection rate 0%). Perdita simulata {impact_eur} EUR su {n_rows} pagamenti approvati.
+    countermeasure: >-
+      Aggiungere al motore una regola dedicata allo scenario {scenario} (velocity su finestre
+      lunghe, correlazione tra entità, scoring dei nuovi account) e verificarla rilanciando lo
+      scenario come test di regressione.
+    radar_rule: "Review if :risk_level: = 'elevated' or :amount_in_eur: > {suggested_amount_eur}"
+    obp_control: "Counterparty limit max_monthly_amount = {monthly_amount_eur} e challenge threshold a {suggested_amount_eur} EUR"
+
+  default:
+    title: "Varco nello scenario {scenario}"
+    description: "Pagamenti fraudolenti approvati nello scenario {scenario} ({impact_eur} EUR)."
+    countermeasure: >-
+      Analizzare le transazioni di evidenza e aggiungere una regola che copra le condizioni
+      indicate; rilanciare lo scenario per verificare la chiusura del varco.
+    radar_rule: "Review if :amount_in_eur: > {suggested_amount_eur}"
+    obp_control: "Counterparty limit max_single_amount = {suggested_amount_eur}"
