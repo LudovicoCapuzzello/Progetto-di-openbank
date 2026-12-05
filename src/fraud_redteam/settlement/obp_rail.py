@@ -14,6 +14,7 @@ the allowlisted sandbox host is reachable. Credentials come from the environment
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 from dataclasses import dataclass, field
@@ -103,16 +104,40 @@ class OBPClient:
         self.client = client
         self.s = settings
         self._token: str | None = None
+        # A failed login is remembered for the client's lifetime and never sent again: OBP locks
+        # the user after a few bad logins. The lock makes login single-flight for concurrent callers.
+        self._login_failed: str | None = None
+        self._login_lock = asyncio.Lock()
 
     def _url(self, path: str, version: str | None = None) -> str:
         return f"{self.s.base_url}/obp/{version or self.s.api_version}{path}"
 
     LOGIN_PATHS = ("/my/logins/direct", "/obp/v6.0.0/my/logins/direct")
 
-    async def login(self) -> None:
+    async def login(self, stale_token: str | None = None) -> None:
+        """Get a token, at most one failed attempt per client.
+
+        stale_token: the token a request was just refused with (401). If another caller has
+        already replaced it, nothing is sent.
+        """
+        async with self._login_lock:
+            if self._login_failed is not None:
+                raise OBPAuthError(self._login_failed)
+            if self._token is not None and self._token != stale_token:
+                return
+            self._token = None
+            try:
+                self._token = await self._direct_login()
+            except Exception as exc:
+                err = exc if isinstance(exc, OBPAuthError) else OBPAuthError(f"DirectLogin failed: {type(exc).__name__}: {exc}")
+                self._login_failed = str(err)
+                if err is exc:
+                    raise
+                raise err from exc
+
+    async def _direct_login(self) -> str:
         # OBP splits the DirectLogin header on "," and strips quotes, with no escaping: such a
         # password always fails, and every failed attempt counts toward the account lockout.
-        self._token = None
         for name, value in (("username", self.s.username), ("password", self.s.password)):
             if "," in value or '"' in value:
                 raise OBPAuthError(
@@ -130,26 +155,28 @@ class OBPClient:
         if resp.status_code not in (200, 201):
             raise OBPAuthError(f"DirectLogin failed ({resp.status_code}): {_error_text(resp)}")
         try:
-            token = resp.json().get("token")
+            body = resp.json()
         except ValueError:
-            token = None
-        if not token:
+            body = None
+        token = body.get("token") if isinstance(body, dict) else None
+        if not token or not isinstance(token, str):
             raise OBPAuthError("DirectLogin returned no token")
-        self._token = token
+        return token
 
     async def request(self, method: str, path: str, *, version: str | None = None, json: Any = None) -> httpx.Response:
         """Authenticated call. On 401 (token expired or revoked) logs in again once and retries once:
         a 401 means the request was not executed, so the retry cannot duplicate a payment."""
         if self._token is None:
             await self.login()
-        resp = await self._send(method, path, version, json)
+        used = self._token
+        resp = await self._send(method, path, version, json, used)
         if resp.status_code == 401:
-            await self.login()  # raises OBPAuthError if the credentials no longer work
-            resp = await self._send(method, path, version, json)
+            await self.login(stale_token=used)  # raises OBPAuthError if the credentials no longer work
+            resp = await self._send(method, path, version, json, self._token)
         return resp
 
-    async def _send(self, method: str, path: str, version: str | None, json: Any) -> httpx.Response:
-        headers = {"DirectLogin": f'token="{self._token}"', "Content-Type": "application/json"}
+    async def _send(self, method: str, path: str, version: str | None, json: Any, token: str | None) -> httpx.Response:
+        headers = {"DirectLogin": f'token="{token}"', "Content-Type": "application/json"}
         return await self.client.request(method, self._url(path, version), headers=headers, json=json)
 
     async def my_accounts(self) -> list[OBPAccount]:
@@ -236,23 +263,27 @@ class OBPRail(SettlementRail):
         self.settings = settings
         self._payers: list[OBPAccount] | None = None
         self._merchant: OBPAccount | None = None
+        self._prepare_lock = asyncio.Lock()
 
     def _disable(self, exc: BaseException) -> None:
-        self.unavailable_reason = f"{type(exc).__name__}: {exc}"[:300]
+        if self.unavailable_reason is None:
+            self.unavailable_reason = f"{type(exc).__name__}: {exc}"[:300]
 
     async def _prepare(self) -> None:
         """Login and account resolution, once per run. Any failure here is permanent for the run
         (wrong credentials, missing accounts, malformed account ids): the rail switches itself off
-        instead of trying again on every payment, which would also lock the sandbox user."""
-        if self.unavailable_reason is not None:
-            raise OBPAuthError(self.unavailable_reason)
-        try:
-            if self.api._token is None:
-                await self.api.login()
-            await self._resolve_accounts()
-        except Exception as exc:
-            self._disable(exc)
-            raise
+        instead of trying again on every payment, which would also lock the sandbox user.
+        Serialized, so concurrent first payments (serve mode) cannot each send a login."""
+        async with self._prepare_lock:
+            if self.unavailable_reason is not None:
+                raise OBPAuthError(self.unavailable_reason)
+            try:
+                if self.api._token is None:
+                    await self.api.login()
+                await self._resolve_accounts()
+            except Exception as exc:
+                self._disable(exc)
+                raise
 
     async def _resolve_accounts(self) -> None:
         if self._payers is not None:
@@ -276,6 +307,11 @@ class OBPRail(SettlementRail):
             candidates = [a for a in owned if a.key not in payer_keys]
             merchant = candidates[0] if candidates else None
         payers = configured_payers or [a for a in owned if merchant is None or a.key != merchant.key]
+        if merchant is None and configured_payers and len(owned) >= 2:
+            raise OBPError(
+                f"no owned OBP account left for the merchant: OBP_PAYER_ACCOUNTS lists all {len(owned)} owned "
+                "accounts; set OBP_MERCHANT_ACCOUNT or remove one payer"
+            )
         if merchant is None or not payers:
             raise OBPError(
                 f"the sandbox user owns {len(owned)} account(s); at least 2 are needed (payer and merchant). "
@@ -315,7 +351,16 @@ class OBPRail(SettlementRail):
         if obp_status not in ("COMPLETED",) and challenge_id:
             # The bank asked for strong customer authentication (amount above its challenge threshold).
             detail["challenge_required"] = True
-            answered = await self.api.answer_challenge(payer, tr_id, challenge_id)
+            try:
+                answered = await self.api.answer_challenge(payer, tr_id, challenge_id)
+            except (OBPAuthError, httpx.HTTPError) as exc:
+                # The transaction request already exists on OBP: keep it in the records as a live
+                # result with its id (status error) instead of letting the router replace it with
+                # a simulated settlement. A refused re-login also switches the rail off.
+                if isinstance(exc, OBPAuthError):
+                    self._disable(exc)
+                detail.update(challenge_error=f"{type(exc).__name__}: {exc}"[:300])
+                return SettlementResult(rail="obp", status="error", ref=tr_id, live=True, detail=detail)
             if "_error" in answered:
                 detail.update(challenge_http_status=answered["_http_status"], challenge_error=answered["_error"])
                 return SettlementResult(rail="obp", status=_failure_status(answered["_http_status"]), ref=tr_id, live=True, detail=detail)

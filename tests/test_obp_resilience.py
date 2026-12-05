@@ -3,6 +3,7 @@ technical errors kept apart from bank refusals, rail switched off for the rest o
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -30,7 +31,7 @@ class FakeOBP:
         self,
         *,
         logins: list[int | Exception] | None = None,
-        tr_statuses: list[int] | None = None,
+        tr_statuses: list[int | Exception] | None = None,
         accounts: list[dict] | None = None,
         tr_body: dict | None = None,
         challenge_status: int = 202,
@@ -57,12 +58,18 @@ class FakeOBP:
                 self.token_no += 1
                 return httpx.Response(outcome, json={"token": f"tok{self.token_no}"})
             return httpx.Response(outcome, json={"message": "OBP-20004: Invalid login credentials."})
+        # Like the real sandbox: only the latest issued token is accepted.
+        if request.headers.get("DirectLogin") != f'token="tok{self.token_no}"':
+            self.calls.append(("stale", path))
+            return httpx.Response(401, json={"message": "OBP-20001: User not logged in."})
         if path.endswith("/my/accounts"):
             self.calls.append(("accounts", path))
             return httpx.Response(200, json={"accounts": self.accounts})
         if path.endswith("/transaction-requests"):
             self.calls.append(("tr", path))
             status = self.tr_statuses.pop(0) if self.tr_statuses else 201
+            if isinstance(status, Exception):
+                raise status
             if status != 201:
                 return httpx.Response(status, json={"message": f"OBP-error {status}"})
             return httpx.Response(201, json=self.tr_body)
@@ -75,8 +82,19 @@ class FakeOBP:
         return httpx.Response(404, json={"message": "not found"})
 
 
-def make_rail(fake: FakeOBP, **settings_kw: object) -> OBPRail:
-    client = build_client(load_safety_config(), "obp", base_url=BASE, inner=httpx.MockTransport(fake))
+def yielding(fake: FakeOBP):
+    """Async handler that yields to the event loop first, so concurrent settles really interleave."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0)
+        return fake(request)
+
+    return handler
+
+
+def make_rail(fake: FakeOBP, *, concurrent: bool = False, **settings_kw: object) -> OBPRail:
+    transport = httpx.MockTransport(yielding(fake) if concurrent else fake)
+    client = build_client(load_safety_config(), "obp", base_url=BASE, inner=transport)
     s = OBPSettings(base_url=BASE, consumer_key="ck", username="u", password="p", **settings_kw)  # type: ignore[arg-type]
     return OBPRail(client, s)
 
@@ -149,7 +167,74 @@ async def test_401_mid_run_logs_in_again_once_and_retries() -> None:
     results = await settle_many(make_router(make_rail(fake), warnings), 2)
     assert [r.status for r in results] == ["settled", "settled"] and all(r.live for r in results)
     assert fake.count("login") == 2 and fake.count("tr") == 3
+    assert fake.count("stale") == 0  # the retry carries the new token, not the refused one
     assert warnings == []
+
+
+async def test_expired_token_is_replaced_without_scripted_status() -> None:
+    fake = FakeOBP(logins=[201, 201])
+    rail = make_rail(fake)
+    router = make_router(rail, [])
+    assert (await router.settle(req(1))).status == "settled"
+    fake.token_no += 1  # the sandbox invalidates the token (expiry)
+    result = await router.settle(req(2))
+    assert result.status == "settled" and fake.count("login") == 2 and fake.count("stale") == 1
+
+
+async def test_concurrent_first_settles_send_a_single_refused_login() -> None:
+    fake = FakeOBP(logins=[401])
+    warnings: list[tuple[str, str]] = []
+    router = make_router(make_rail(fake, concurrent=True), warnings)
+    results = await asyncio.gather(*(router.settle(req(i)) for i in range(1, 5)))
+    assert fake.count("login") == 1
+    assert all(r.rail == "simulated" for r in results) and len(warnings) == 1
+
+
+async def test_concurrent_401s_share_one_relogin() -> None:
+    fake = FakeOBP(logins=[201, 201])
+    router = make_router(make_rail(fake, concurrent=True), [])
+    assert (await router.settle(req(1))).status == "settled"
+    fake.token_no += 1  # token expires while 3 transfers are in flight
+    results = await asyncio.gather(*(router.settle(req(i)) for i in range(2, 5)))
+    assert [r.status for r in results] == ["settled"] * 3 and fake.count("login") == 2
+
+
+async def test_relogin_network_error_switches_rail_off() -> None:
+    fake = FakeOBP(logins=[201, httpx.ConnectError("down")], tr_statuses=[401])
+    warnings: list[tuple[str, str]] = []
+    results = await settle_many(make_router(make_rail(fake), warnings), 3)
+    assert fake.count("login") == 2  # the original login and one failed re-login, never more
+    assert all(r.rail == "simulated" for r in results) and len(warnings) == 1
+
+
+async def test_transient_failures_mid_run_leave_the_rail_on() -> None:
+    fake = FakeOBP(tr_statuses=[503, httpx.ReadTimeout("slow"), 201])
+    warnings: list[tuple[str, str]] = []
+    results = await settle_many(make_router(make_rail(fake), warnings), 3)
+    assert [(r.rail, r.status) for r in results] == [("obp", "error"), ("obp", "error"), ("obp", "settled")]
+    assert all(r.live for r in results) and warnings == [] and fake.count("login") == 1
+
+
+async def test_challenge_401_with_refused_relogin_keeps_the_live_transfer() -> None:
+    fake = FakeOBP(
+        logins=[201, 401], tr_body={"id": "tr-2", "status": "INITIATED", "challenges": [{"id": "ch-1"}]},
+        challenge_status=401,
+    )
+    warnings: list[tuple[str, str]] = []
+    router = make_router(make_rail(fake), warnings)
+    first = await router.settle(req(1, amount_minor=150_000))
+    assert (first.rail, first.status, first.ref, first.live) == ("obp", "error", "tr-2", True)
+    assert "DirectLogin failed (401)" in first.detail["challenge_error"]
+    later = await settle_many(router, 2)
+    assert all(r.rail == "simulated" for r in later)
+    assert fake.count("login") == 2 and len(warnings) == 1
+
+
+async def test_all_owned_accounts_listed_as_payers_gives_a_clear_reason() -> None:
+    warnings: list[tuple[str, str]] = []
+    rail = make_rail(FakeOBP(), payer_accounts=[f"test-bank/{a['id']}" for a in ACCOUNTS])
+    await make_router(rail, warnings).settle(req())
+    assert "no owned OBP account left for the merchant" in warnings[0][1]
 
 
 async def test_401_and_refused_relogin_switch_rail_off() -> None:
@@ -196,11 +281,18 @@ async def test_challenge_failure_mapping(challenge_status: int, expected: str) -
 
 
 async def test_payer_accounts_alone_are_honoured() -> None:
-    fake = FakeOBP()
-    rail = make_rail(fake, payer_accounts=["test-bank/payer-2"])
-    result = await make_router(rail, []).settle(req())
-    assert result.status == "settled"
-    assert result.detail["payer"] == "test-bank/payer-2" and result.detail["payee"] == "test-bank/merchant-1"
+    rail = make_rail(FakeOBP(), payer_accounts=["test-bank/payer-2"])
+    results = await settle_many(make_router(rail, []), 4)
+    assert all(r.status == "settled" for r in results)
+    assert {r.detail["payer"] for r in results} == {"test-bank/payer-2"}
+    assert {r.detail["payee"] for r in results} == {"test-bank/merchant-1"}
+
+
+async def test_configured_payer_that_is_the_first_owned_account_is_not_the_merchant() -> None:
+    rail = make_rail(FakeOBP(), payer_accounts=["test-bank/merchant-1"])
+    results = await settle_many(make_router(rail, []), 3)
+    assert {r.detail["payer"] for r in results} == {"test-bank/merchant-1"}
+    assert {r.detail["payee"] for r in results} == {"test-bank/payer-1"}  # never a self-transfer
 
 
 async def test_live_budget_still_caps_calls() -> None:
