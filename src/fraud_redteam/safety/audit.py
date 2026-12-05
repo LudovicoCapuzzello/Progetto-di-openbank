@@ -11,7 +11,9 @@ from typing import Any
 
 _PAN_RE = re.compile(r"(?<!\d)\d{12,19}(?!\d)")
 _KEY_RE = re.compile(r"\b(sk|rk|pk)_(test|live)_[0-9A-Za-z]{8,}")
-_DIRECTLOGIN_RE = re.compile(r'(DirectLogin\s+[^"]*?(token|password|consumer_key)=")[^"]*(")', re.I)
+# DirectLogin credentials, quoted or not, wherever they appear in a header or message:
+# username="u", password="p", consumer_key="k" / token="t"
+_DIRECTLOGIN_RE = re.compile(r'\b(password|token|consumer_key)(\s*=\s*)("?)[^",\s]*("?)', re.I)
 
 
 def redact(value: Any) -> Any:
@@ -19,10 +21,10 @@ def redact(value: Any) -> Any:
     if isinstance(value, str):
         value = _PAN_RE.sub("[REDACTED_PAN]", value)
         value = _KEY_RE.sub(lambda m: f"{m.group(1)}_{m.group(2)}_[REDACTED]", value)
-        return _DIRECTLOGIN_RE.sub(r"\1[REDACTED]\3", value)
+        return _DIRECTLOGIN_RE.sub(r"\1\2\3[REDACTED]\4", value)
     if isinstance(value, dict):
         return {
-            k: ("[REDACTED]" if str(k).lower() in {"pan", "password", "authorization", "token", "cvc"} else redact(v))
+            k: ("[REDACTED]" if str(k).lower() in {"pan", "password", "authorization", "token", "cvc", "directlogin"} else redact(v))
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
