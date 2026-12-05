@@ -60,6 +60,10 @@ def live_settlement_rows(records: list[TransactionRecord]) -> list[dict[str, Any
             "final_status": r.final_status.value,
             "is_fraud": r.is_fraud,
             "scenario_label": r.scenario_label,
+            # our engine's decision next to what Stripe Radar said on the same payment (cards only)
+            "engine_decision": r.decision.value if r.decision is not None else None,
+            "radar_outcome": (r.settlement_detail or {}).get("outcome_type") if r.settlement_rail == "stripe" else None,
+            "radar_risk_level": (r.settlement_detail or {}).get("risk_level") if r.settlement_rail == "stripe" else None,
         }
         for r in rows
     ]

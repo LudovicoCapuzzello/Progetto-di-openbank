@@ -233,7 +233,7 @@
   <div class="card" style="overflow-x:auto">
   {% if r.live_settlements %}
     <table>
-      <thead><tr><th>Rail</th><th>Riferimento</th><th>Stato</th><th class="num">Importo</th><th>Esito finale</th><th>Frode simulata</th><th>Pagamento</th></tr></thead>
+      <thead><tr><th>Rail</th><th>Riferimento</th><th>Stato</th><th class="num">Importo</th><th>Esito finale</th><th>Nostro motore</th><th>Stripe Radar (test mode)</th><th>Frode simulata</th><th>Pagamento</th></tr></thead>
       <tbody>
       {% for s in r.live_settlements %}
         <tr>
@@ -242,12 +242,15 @@
           <td>{{ s.status or "n/d" }}</td>
           <td class="num">{{ s.currency }} {{ s.amount_minor|eur }}</td>
           <td>{{ s.final_status|final }}</td>
+          <td class="mono">{{ s.engine_decision or "n/d" }}</td>
+          <td class="mono">{% if s.rail == "stripe" %}{{ s.radar_outcome or "n/d" }}{% if s.radar_risk_level %} · risk {{ s.radar_risk_level }}{% endif %}{% else %}—{% endif %}</td>
           <td>{% if s.is_fraud %}<span class="yes">sì</span>{% else %}<span class="no">no</span>{% endif %}</td>
           <td class="mono">{{ s.payment_id or "n/d" }}</td>
         </tr>
       {% endfor %}
       </tbody>
     </table>
+    <p class="lead" style="margin-top:8px">Limiti del confronto con Radar: in test mode Stripe valuta i PaymentMethod di test (per esempio pm_card_radarBlock è sempre bloccato), non il rischio reale del traffico simulato; dispositivo e IP simulati arrivano solo come metadata. Radar vede solo i pagamenti che il nostro motore ha già approvato.</p>
   {% else %}
     <p class="empty">Nessun regolamento live in questo run (rail simulato).</p>
   {% endif %}

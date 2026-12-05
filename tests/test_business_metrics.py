@@ -68,6 +68,23 @@ def test_metric_set_money_fields(make_record) -> None:
     assert m.protection_score == protection_score(10_000, 4_000, 20_000, 5_000, 5_000)
 
 
+def test_live_rows_show_engine_decision_next_to_radar(make_record) -> None:
+    from fraud_redteam.models import Decision
+    from fraud_redteam.reporting.builder import live_settlement_rows
+
+    card = make_record(seq=7, is_fraud=True, final_status="approved", amount_minor=1_000).model_copy(update={
+        "decision": Decision.APPROVE, "settlement_live": True, "settlement_rail": "stripe", "settlement_ref": "pi_1",
+        "settlement_status": "settled", "settlement_detail": {"outcome_type": "authorized", "risk_level": "normal"},
+    })
+    bank = make_record(seq=8, is_fraud=False, final_status="approved", amount_minor=2_000).model_copy(update={
+        "decision": Decision.APPROVE, "settlement_live": True, "settlement_rail": "obp", "settlement_ref": "tr-1",
+        "settlement_status": "settled", "settlement_detail": {"obp_status": "COMPLETED"},
+    })
+    rows = live_settlement_rows([card, bank])
+    assert rows[0]["engine_decision"] == "approve" and rows[0]["radar_outcome"] == "authorized"
+    assert rows[0]["radar_risk_level"] == "normal" and rows[1]["radar_outcome"] is None
+
+
 def test_fairness_flags_profile_blocked_while_regulars_never_are(make_record) -> None:
     groups = {g.profile: g for g in fairness_groups(_rows(make_record))}
     assert set(groups) == {"benign_regular", "benign_ai_shopper", "benign_traveler"}
