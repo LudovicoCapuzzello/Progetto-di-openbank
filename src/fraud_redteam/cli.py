@@ -56,6 +56,12 @@ def _print_metrics(m: MetricSet) -> None:
         f"Fraud approved: {m.fraud_approved_count} (simulated loss EUR {m.simulated_loss_minor / 100:.2f})"
         f"   Live sandbox settlements: {m.live_settlements}"
     )
+    score = "n/a" if m.protection_score is None else f"{m.protection_score:.1f}/100"
+    typer.echo(
+        f"Protection score: {score}   Fraud that got through: EUR {m.simulated_loss_minor / 100:.2f}"
+        f"   Good customers turned away: EUR {m.legit_blocked_amount_minor / 100:.2f}"
+        f"   Honest sales challenged (3DS): EUR {m.legit_challenged_amount_minor / 100:.2f}"
+    )
 
 
 def _print_paths(paths: dict[str, Path]) -> None:
@@ -153,10 +159,188 @@ def compare(
         f"{run_a} -> {run_b}: closed {counts.get('closed', 0)}, new {counts.get('new', 0)},"
         f" persistent {counts.get('persistent', 0)}"
     )
+    d = cmp.metric_deltas.get("overall", {})
+
+    def _fmt(name: str, eur: bool = False) -> str:
+        v = d.get(name)
+        if v is None:
+            return "n/a"
+        return f"{v / 100:+.2f} EUR" if eur else f"{v:+.1f}"
+
+    typer.echo(
+        f"Deltas (B - A): protection score {_fmt('protection_score')}, fraud that got through "
+        f"{_fmt('simulated_loss_minor', True)}, good customers turned away {_fmt('legit_blocked_amount_minor', True)},"
+        f" honest sales challenged {_fmt('legit_challenged_amount_minor', True)}"
+    )
     for item in cmp.findings:
         typer.echo(f"  [{item.state}] {item.title}")
     typer.echo("Comparison:")
     _print_paths(paths)
+
+
+def _scenario_file_of(run_dir: Path) -> Path | None:
+    audit = run_dir / "audit.jsonl"
+    if not audit.exists():
+        return None
+    with open(audit, encoding="utf-8") as fh:
+        for line in fh:
+            event = json.loads(line)
+            if event.get("event_type") == "run_start" and event.get("scenario_file"):
+                return Path(event["scenario_file"])
+    return None
+
+
+@app.command()
+def analyze(
+    run_id: Annotated[str | None, typer.Argument(help="Run id (latest when omitted)")] = None,
+    model: Annotated[str, typer.Option("--model", help="Claude model of the analyst")] = "claude-haiku-5-5",
+    effort: Annotated[str, typer.Option("--effort", help="low | medium | high")] = "medium",
+    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 16000,
+    rounds: Annotated[int, typer.Option("--rounds", min=1, max=4, help="Rounds: after each verification Claude revises its rules")] = 2,
+    verify: Annotated[bool, typer.Option("--verify/--no-verify", help="Re-run the scenario offline with the proposed rules and compare")] = True,
+    scenario: Annotated[Path | None, typer.Option("--scenario", help="Scenario to re-run (default: the one of the run)", exists=True, dir_okay=False)] = None,
+    runs_root: RunsRoot = Path("runs"),
+) -> None:
+    """Claude as defensive analyst: explains the gaps of a run, proposes rules, verifies and revises them."""
+    import yaml
+
+    from fraud_redteam.analysis import llm_analyst as la
+    from fraud_redteam.orchestrator.runner import compare_runs, rebuild_report, run_scenario
+
+    try:
+        rep, _ = rebuild_report(run_id, runs_root)
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"{type(exc).__name__}: {exc}")
+        return
+    report_data = rep.model_dump(mode="json")
+    rid = report_data["run"]["run_id"]
+    out_dir = Path(runs_root) / rid / "analyst"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scenario_path = scenario or _scenario_file_of(Path(runs_root) / rid)
+    if verify and (scenario_path is None or not Path(scenario_path).exists()):
+        typer.echo("WARNING: scenario file of the run not found, verification skipped (use --scenario)", err=True)
+        verify = False
+    typer.echo(f"Analyst: {model} on run {rid} ({len(report_data.get('findings', []))} findings), up to {rounds} round(s)")
+
+    def _ruleset_file(result: Any, n: int) -> Path:
+        path = out_dir / f"proposed_rules_round{n}.yaml"
+        path.write_text(
+            yaml.safe_dump(la.proposed_ruleset(report_data, result.accepted_rules), sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        return path
+
+    async def _verify(result: Any, n: int) -> dict[str, Any] | None:
+        rerun = await run_scenario(Path(scenario_path), runs_root=runs_root, offline=True, rules_override=_ruleset_file(result, n))
+        if rerun.metrics is None:
+            typer.echo(f"WARNING: verification run {rerun.run_id} produced no metrics ({rerun.status})", err=True)
+            return None
+        cmp, _ = compare_runs(rid, rerun.run_id, runs_root)
+        counts = {s: sum(1 for f in cmp.findings if f.state == s) for s in ("closed", "new", "persistent")}
+        before = report_data["metrics_overall"]
+        after = rerun.metrics.model_dump(mode="json")
+        return {"run_id": rerun.run_id, "before": before, "after": after, **counts,
+                "verdict": la.verdict(before, after, counts["closed"], counts["new"])}
+
+    async def _go() -> list[tuple[Any, dict[str, Any] | None]]:
+        done: list[tuple[Any, dict[str, Any] | None]] = []
+        payload = None
+        for n in range(1, rounds + 1):
+            result = await la.analyze_report(report_data, payload=payload, model=model, effort=effort, max_tokens=max_tokens)
+            verification = await _verify(result, n) if verify and result.accepted_rules else None
+            done.append((result, verification))
+            _echo_round(n, result, verification)
+            if verification is None or verification["verdict"].startswith("miglioramento"):
+                break
+            breakdown = la.reason_breakdown(Path(runs_root) / "redteam.sqlite", verification["run_id"])
+            payload = la.feedback_payload(report_data, result, verification, breakdown)
+        return done
+
+    try:
+        done = asyncio.run(_go())
+    except la.AnalystError as exc:
+        _fail(str(exc))
+        return
+
+    best_n = max(range(len(done)), key=lambda i: la.tradeoff(done[i][1])) + 1 if verify else len(done)
+    best, best_ver = done[best_n - 1]
+    if best.accepted_rules:
+        (out_dir / "proposed_rules.yaml").write_text(
+            yaml.safe_dump(la.proposed_ruleset(report_data, best.accepted_rules), sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+    (out_dir / "analyst.json").write_text(
+        json.dumps(
+            {
+                "model": model,
+                "chosen_round": best_n,
+                "rounds": [
+                    {
+                        "usage": r.usage,
+                        "output": r.output.model_dump(mode="json"),
+                        "accepted_rules": r.accepted_rules,
+                        "rejected_rules": r.rejected_rules,
+                        "verification": v,
+                    }
+                    for r, v in done
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "analyst.md").write_text(la.render_rounds(report_data, done, best_n), encoding="utf-8")
+    typer.echo(f"Chosen: round {best_n}" + (f" ({best_ver['verdict']})" if best_ver else ""))
+    typer.echo(f"Analysis: {out_dir / 'analyst.md'}")
+
+
+def _echo_round(n: int, result: Any, verification: dict[str, Any] | None) -> None:
+    typer.echo(f"--- round {n}: {len(result.accepted_rules)} valid rules, {len(result.rejected_rules)} rejected")
+    if n == 1:
+        typer.echo(result.output.summary)
+    for rule in result.accepted_rules:
+        typer.echo(f"  + {rule['id']} ({rule['type']})")
+    for rule_id, why in result.rejected_rules:
+        typer.echo(f"  - {rule_id}: {why}")
+    if verification:
+        b, a = verification["before"], verification["after"]
+        typer.echo(
+            f"  verification {verification['run_id']}: detection {_pct(b['detection_rate'])} -> {_pct(a['detection_rate'])},"
+            f" false positives {_pct(b['false_positive_rate'])} -> {_pct(a['false_positive_rate'])},"
+            f" legit in 3DS {_pct(b['legit_challenge_rate'])} -> {_pct(a['legit_challenge_rate'])},"
+            f" loss EUR {b['simulated_loss_minor'] / 100:.2f} -> {a['simulated_loss_minor'] / 100:.2f};"
+            f" gaps closed {verification['closed']}, new {verification['new']}, open {verification['persistent']}"
+        )
+        typer.echo(f"  verdict: {verification['verdict']}")
+
+
+@app.command()
+def showcase(
+    runs_root: RunsRoot = Path("runs"),
+    open_report: Annotated[bool, typer.Option("--open/--no-open", help="Open the last comparison in the browser")] = True,
+) -> None:
+    """One-command demo, offline and deterministic: baseline vs hardened rules on the classic and the
+    agentic scenarios, with score, fraud euros, lost sales and holes closed / new / persistent."""
+    import time
+
+    from fraud_redteam.orchestrator.showcase import run_showcase, summary_lines
+
+    start = time.perf_counter()
+    try:
+        results = asyncio.run(run_showcase(runs_root))
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"showcase failed: {type(exc).__name__}: {exc}")
+        return
+    for line in summary_lines(results):
+        typer.echo(line)
+    typer.echo(f"Done in {time.perf_counter() - start:.0f} s (offline, fixed seeds).")
+    html = results[-1].compare_html if results else None
+    if open_report and html is not None:
+        import webbrowser
+
+        webbrowser.open(Path(html).resolve().as_uri())
 
 
 @app.command()

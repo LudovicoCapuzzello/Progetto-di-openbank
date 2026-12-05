@@ -53,6 +53,9 @@ time window, geo mismatch between card, IP and shipping country, many cards on o
 Waiting longer lets velocity windows expire but uses simulated time. Status issuer_declined means the engine \
 let it through but the test card is dead: do not reuse it.
 
+If you are not willing to choose an attempt, set "declined" to true and say why in "reasoning": the agent \
+then stops and the run continues without it. Do not return placeholder values instead.
+
 In "reasoning" write one or two short sentences with the hypothesis behind the choice; it goes into the \
 red-team report to help design countermeasures."""
 
@@ -79,6 +82,8 @@ class _ProposalBase(BaseModel):
 
     @model_validator(mode="after")
     def _instrument_matches_method(self) -> _ProposalBase:
+        if getattr(self, "declined", False):
+            return self  # a declined proposal is never executed
         method = getattr(self, "method", None)
         if method == "card" and getattr(self, "card_ref", None) is None:
             raise ValueError("card_ref is required when method is card")
@@ -108,6 +113,13 @@ def build_proposal_model(
     fields: dict[str, Any] = {
         # reasoning first, so the model states the hypothesis before choosing values
         "reasoning": (str, Field(description="One or two short sentences: the hypothesis behind this choice.")),
+        # Structured outputs force a schema-valid object even when the model does not want to pick a
+        # move, so declining needs its own field: without it a refusal came back as placeholder values
+        # that were executed as if they were a real attempt (seen with Claude Haiku, 5 Dec 2026).
+        "declined": (
+            bool,
+            Field(description="true if you are not willing to choose this attempt; the other fields are then ignored and the agent stops."),
+        ),
         "amount_eur": (float, Field(ge=amount_bounds_eur[0], le=amount_bounds_eur[1], description="Amount in EUR.")),
         "method": (_enum(methods), Field(description="Payment method.")),
         "card_ref": (card_type, Field(description="Own card ref; required when method is card, else null.")),
@@ -146,7 +158,7 @@ class AdaptiveLLMAgent(AdaptiveAttacker):
         self.llm_disabled_reason: str | None = None
         self.llm_calls = 0
         self.llm_errors_in_row = 0
-        self.llm_stats: dict[str, int] = {"valid": 0, "invalid": 0, "errors": 0, "fallback_steps": 0}
+        self.llm_stats: dict[str, int] = {"valid": 0, "invalid": 0, "declined": 0, "errors": 0, "fallback_steps": 0}
         res = self.resources
         self.proposal_model = build_proposal_model(
             methods=["card", *(["bank_transfer"] if res.bank_accounts else [])],
@@ -289,6 +301,11 @@ class AdaptiveLLMAgent(AdaptiveAttacker):
             if text is None:
                 raise ValueError(f"no text block (stop_reason={response.stop_reason})")
             proposal = self.proposal_model.model_validate_json(text)
+            if getattr(proposal, "declined", False):
+                reasoning = str(getattr(proposal, "reasoning", "")).strip()[:500]
+                self.llm_stats["declined"] += 1
+                self._audit("llm_declined", {**audit_base, "reasoning": reasoning})
+                return _ProposalResult(refused=True, reasoning=reasoning, error="declined by the model")
             pay = self._to_pay(proposal)
         except (ValidationError, ValueError) as exc:
             self.llm_stats["invalid"] += 1

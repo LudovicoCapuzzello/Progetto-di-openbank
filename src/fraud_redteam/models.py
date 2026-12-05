@@ -186,6 +186,25 @@ class ResourceRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+Actor = Literal["human", "ai_agent"]
+
+
+class Mandate(BaseModel):
+    """What a user authorised an AI shopping agent to do, signed by a trust anchor.
+
+    In the simulation the signature is an HMAC from fraud_redteam.agentic (a simulated agent
+    registry); in production this role is played by network agent tokens or signed mandates.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    agent_id: str
+    max_amount_eur: float = Field(gt=0)  # per payment
+    signature: str
+    # Optional scope, covered by the signature when set:
+    daily_cap_eur: float | None = Field(default=None, gt=0)  # total per 24 hours
+    allowed_merchants: tuple[str, ...] | None = None  # sellers (or "category:seller") the user approved
+
+
 class Pay(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["pay"] = "pay"
@@ -199,6 +218,11 @@ class Pay(BaseModel):
     ip_ref: str
     account_ref: str | None = None  # merchant account; None = guest checkout
     shipping_country: str | None = None  # None = identity country
+    # Who is paying (agentic commerce). Humans leave these at their defaults.
+    actor: Actor = "human"  # declared by the client
+    session_seconds: float | None = None  # checkout page load -> submit; None = human-like default
+    mandate: Mandate | None = None  # AI agents acting for a user
+    merchant_id: str | None = None  # marketplace seller paid; None = the shop itself
 
 
 class CreateAccount(BaseModel):
@@ -264,6 +288,10 @@ class PaymentRequest(BaseModel):
     billing_address: Address
     shipping_address: Address
     timestamp: datetime  # simulated, UTC
+    actor: Actor = "human"  # declared client type: a person or an AI agent acting for one
+    session_seconds: float | None = None  # time from checkout page load to submit
+    mandate: Mandate | None = None  # signed authorisation of an AI agent
+    merchant_id: str | None = None  # marketplace seller paid; None = the shop itself
 
     def wire_json(self) -> dict[str, Any]:
         """The JSON body actually sent to the target (PAN revealed)."""
@@ -548,6 +576,27 @@ class MetricSet(BaseModel):
     time_to_detect_attempts: float | None = None  # mean attempts before first engine block per fraud agent
     time_to_detect_sim_seconds: float | None = None
     live_settlements: int = 0
+    # Money view: what the fraud cost and what blocking honest customers cost (same rows as above).
+    fraud_attempted_amount_minor: int = 0  # all fraudulent amounts attempted
+    legit_amount_minor: int = 0  # all legitimate amounts attempted
+    legit_blocked_amount_minor: int = 0  # honest sales blocked by our engine ("good customers turned away")
+    legit_challenged_amount_minor: int = 0  # honest sales sent to a 3DS challenge (friction)
+    protection_score: float | None = None  # 0-100, see analysis.metrics.protection_score
+
+
+class FairnessGroup(BaseModel):
+    """How one synthetic customer profile is treated by the engine (false positives by profile)."""
+
+    profile: str  # scenario label of the legitimate agent type (synthetic profile)
+    n_payments: int
+    blocked: int
+    challenged: int
+    block_rate: float | None
+    challenge_rate: float | None
+    blocked_amount_minor: int
+    ratio_vs_reference: float | None  # block rate / reference profile block rate
+    flagged: bool
+    note: str = ""
 
 
 class Condition(BaseModel):
@@ -604,6 +653,7 @@ class Report(BaseModel):
     metrics_overall: MetricSet  # 3. metrics
     metrics_by_scenario: list[MetricSet]
     false_positives: list[FalsePositiveGroup]  # 4. false-positive analysis
+    fairness: list[FairnessGroup] = []  # 4b. treatment of each legitimate profile
     inferred_rules: list[InferredRule] = []  # 5. inferred vs real rules
     recommendations: list[str]  # 6. prioritised recommendations
     live_settlements: list[dict[str, Any]] = []  # Stripe / OBP calls made during the run

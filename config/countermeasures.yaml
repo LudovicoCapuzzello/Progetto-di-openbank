@@ -130,6 +130,63 @@ gaps:
     radar_rule: "Review if :risk_level: = 'elevated' or :amount_in_eur: > {suggested_amount_eur}"
     obp_control: "Counterparty limit max_monthly_amount = {monthly_amount_eur} e challenge threshold a {suggested_amount_eur} EUR"
 
+  # ---------------- agentic commerce (AI agents paying for a user) ----------------
+  # Radar rules read merchant-set PaymentIntent metadata with ::key:: (agent_id, agent_seller_allowed,
+  # agent_daily_total_eur): the merchant computes them from the mandate before creating the payment.
+  # OBP: counterparty limits are a real OBP feature (per beneficiary); mandate-style consents with a
+  # seller allowlist are marked "da verificare" because we did not test them on the sandbox.
+  agent_unapproved_seller:
+    title: "Agente AI con mandato valido ha pagato un venditore non autorizzato"
+    description: >-
+      Un assistente AI legittimo (firma del mandato valida, importo sotto il limite per pagamento,
+      carta, account e IP abituali) ha pagato {n_rows} "acconti" a un venditore che l'utente non ha
+      mai approvato ({impact_eur} EUR): è l'effetto di una prompt injection nella pagina del
+      venditore. I controlli classici e la sola verifica della firma lo lasciano passare.
+    countermeasure: >-
+      Far rispettare l'ambito del mandato, non solo la firma: rifiutare i pagamenti di un agente
+      verso venditori assenti dalla lista allowed_merchants del mandato (regola agent_mandate con
+      out_of_scope_score >= soglia di rifiuto) e chiedere conferma all'utente per ogni nuovo
+      beneficiario proposto dall'agente.
+    radar_rule: "Block if ::agent_id:: != '' and ::agent_seller_allowed:: = 'false'"
+    obp_control: "Counterparty limit max_single_amount = 0 (o nessun counterparty) per i beneficiari fuori dal mandato; consent con lista di beneficiari ammessi (da verificare sulla sandbox)"
+
+  agent_mandate_drift:
+    title: "Agente AI uscito dal mandato restando sotto il limite per pagamento"
+    description: >-
+      Un agente con mandato valido ha fatto {n_rows} pagamenti approvati ({impact_eur} EUR), tutti
+      sotto il limite per pagamento, ma verso venditori fuori dalla lista del mandato e oltre il
+      limite giornaliero firmato dall'utente.
+    countermeasure: >-
+      Controllare il totale nelle 24 ore per agente contro il daily_cap_eur del mandato e i
+      venditori contro allowed_merchants (regola agent_mandate con daily_cap_score e
+      out_of_scope_score >= soglia di rifiuto); notificare l'utente quando l'agente si avvicina
+      al limite.
+    radar_rule: "Block if ::agent_id:: != '' and (::agent_seller_allowed:: = 'false' or ::agent_daily_total_eur:: > ::agent_daily_cap_eur::)"
+    obp_control: "Counterparty limit max_single_amount e max_monthly_amount sul beneficiario; limite giornaliero per consent (da verificare sulla sandbox)"
+
+  agent_over_mandate:
+    title: "Agente AI ha pagato oltre il mandato o con un mandato falsificato"
+    description: >-
+      {n_rows} pagamenti di un agente dirottato approvati ({impact_eur} EUR): importo sopra il
+      limite firmato dall'utente o mandato con firma non valida.
+    countermeasure: >-
+      Verificare la firma del mandato a ogni pagamento e rifiutare gli importi sopra
+      max_amount_eur (regola agent_mandate con unverified_score e over_mandate_score >= soglia di
+      rifiuto).
+    radar_rule: "Block if ::agent_id:: != '' and (::agent_mandate_valid:: = 'false' or :amount_in_eur: > ::agent_mandate_max_eur::)"
+    obp_control: "Counterparty limit max_single_amount = limite del mandato sul beneficiario"
+
+  undeclared_automation:
+    title: "Automazione non dichiarata approvata (bot che si finge persona)"
+    description: >-
+      {n_rows} pagamenti di un bot che si dichiara umano ma compila il checkout in pochi secondi
+      sono stati approvati ({impact_eur} EUR).
+    countermeasure: >-
+      Regola automation: checkout inviato in meno di 8 secondi da un client che non si dichiara
+      agente -> 3DS; gli agenti dichiarati e verificati restano esenti per non bloccarli.
+    radar_rule: "Request 3D Secure if ::checkout_session_seconds:: < 8 and ::agent_id:: = ''"
+    obp_control: "Challenge threshold delle transaction request abbassata per i client senza consent di agente"
+
   default:
     title: "Varco nello scenario {scenario}"
     description: "Pagamenti fraudolenti approvati nello scenario {scenario} ({impact_eur} EUR)."

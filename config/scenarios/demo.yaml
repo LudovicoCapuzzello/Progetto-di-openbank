@@ -110,9 +110,11 @@ agents:
   - type: benign_family
     count: 3
     params: {members: 3, purchases_per_week: [5, 10]}
-# Regression targets for the current ruleset (exit code != 0 when violated).
+# Regression targets (exit code != 0 when violated). The baseline ruleset is meant to FAIL them
+# (55.9% detection, 59 frauds / EUR 2040 approved); fraud_rules_hardened.yaml is meant to PASS
+# (71.4% detection, 30 frauds / EUR 924 approved, false positives unchanged at 1.0%).
 expectations:
-  max_fraud_approved: 120
-  max_fraud_approved_amount_eur: 3000
-  min_detection_rate: 0.6
-  max_false_positive_rate: 0.05
+  max_fraud_approved: 40
+  max_fraud_approved_amount_eur: 1200
+  min_detection_rate: 0.65
+  max_false_positive_rate: 0.02
