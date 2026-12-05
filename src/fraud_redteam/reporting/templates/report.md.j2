@@ -9,6 +9,10 @@ Aspettative di regressione: **rispettate**
 Aspettative di regressione: **violate** — {{ r.expectation_failures|join("; ") }}
 {% endif %}
 
+| Punteggio di protezione | Frodi passate | Clienti onesti respinti | Vendite oneste in 3DS |
+|---|---|---|---|
+| **{{ m.protection_score|num }}/100** | € {{ m.simulated_loss_minor|eur }} | € {{ m.legit_blocked_amount_minor|eur }} | € {{ m.legit_challenged_amount_minor|eur }} |
+
 | Detection rate | Falsi positivi | Legittimi in challenge 3DS | Perdita simulata |
 |---|---|---|---|
 | {{ m.detection_rate|pct }} | {{ m.false_positive_rate|pct }} | {{ m.legit_challenge_rate|pct }} | € {{ m.simulated_loss_minor|eur }} |
@@ -58,6 +62,16 @@ Nessun finding: nessun pagamento fraudolento approvato.
 {% endfor %}
 {% else %}
 Nessun cliente legittimo bloccato dal motore.
+{% endif %}
+{% if r.fairness %}
+
+### Equità per profilo cliente (profili sintetici)
+
+| Profilo | Pagamenti | Bloccati | In 3DS | Tasso di blocco | Vs clienti abituali | Vendite perse (€) | Segnalazione |
+|---|---:|---:|---:|---:|---:|---:|---|
+{% for g in r.fairness %}
+| {{ g.profile }} | {{ g.n_payments }} | {{ g.blocked }} | {{ g.challenged }} | {{ g.block_rate|pct }} | {% if g.ratio_vs_reference is not none %}{{ g.ratio_vs_reference|num }}×{% else %}n/d{% endif %} | {{ g.blocked_amount_minor|eur }} | {{ g.note }} |
+{% endfor %}
 {% endif %}
 
 ## 5. Regole inferite e regole reali

@@ -571,6 +571,27 @@ class MetricSet(BaseModel):
     time_to_detect_attempts: float | None = None  # mean attempts before first engine block per fraud agent
     time_to_detect_sim_seconds: float | None = None
     live_settlements: int = 0
+    # Money view: what the fraud cost and what blocking honest customers cost (same rows as above).
+    fraud_attempted_amount_minor: int = 0  # all fraudulent amounts attempted
+    legit_amount_minor: int = 0  # all legitimate amounts attempted
+    legit_blocked_amount_minor: int = 0  # honest sales blocked by our engine ("good customers turned away")
+    legit_challenged_amount_minor: int = 0  # honest sales sent to a 3DS challenge (friction)
+    protection_score: float | None = None  # 0-100, see analysis.metrics.protection_score
+
+
+class FairnessGroup(BaseModel):
+    """How one synthetic customer profile is treated by the engine (false positives by profile)."""
+
+    profile: str  # scenario label of the legitimate agent type (synthetic profile)
+    n_payments: int
+    blocked: int
+    challenged: int
+    block_rate: float | None
+    challenge_rate: float | None
+    blocked_amount_minor: int
+    ratio_vs_reference: float | None  # block rate / reference profile block rate
+    flagged: bool
+    note: str = ""
 
 
 class Condition(BaseModel):
@@ -627,6 +648,7 @@ class Report(BaseModel):
     metrics_overall: MetricSet  # 3. metrics
     metrics_by_scenario: list[MetricSet]
     false_positives: list[FalsePositiveGroup]  # 4. false-positive analysis
+    fairness: list[FairnessGroup] = []  # 4b. treatment of each legitimate profile
     inferred_rules: list[InferredRule] = []  # 5. inferred vs real rules
     recommendations: list[str]  # 6. prioritised recommendations
     live_settlements: list[dict[str, Any]] = []  # Stripe / OBP calls made during the run

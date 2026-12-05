@@ -9,7 +9,7 @@ from typing import Any
 from fraud_redteam.analysis.common import SEVERITY_ORDER, fmt_eur, is_blocked, metric_rows, row_ref
 from fraud_redteam.analysis.findings import generate_findings
 from fraud_redteam.analysis.inference import infer_rules
-from fraud_redteam.analysis.metrics import compute_metrics, undetected_fraud_agents
+from fraud_redteam.analysis.metrics import compute_metrics, fairness_groups, undetected_fraud_agents
 from fraud_redteam.models import (
     AgentInfo,
     FalsePositiveGroup,
@@ -138,6 +138,13 @@ def _executive_summary(
             f"Clienti legittimi: {_pct(overall.false_positive_rate)} bloccati per errore (falsi positivi), "
             f"{_pct(overall.legit_challenge_rate)} sottoposti a challenge 3DS."
         )
+    if overall.protection_score is not None:
+        bullets.insert(1, (
+            f"Punteggio di protezione {overall.protection_score:.1f}/100: frodi passate "
+            f"{fmt_eur(overall.simulated_loss_minor)} EUR, clienti onesti respinti "
+            f"{fmt_eur(overall.legit_blocked_amount_minor)} EUR, vendite in challenge 3DS "
+            f"{fmt_eur(overall.legit_challenged_amount_minor)} EUR."
+        ))
     counts = {s: sum(1 for f in findings if f.severity == s) for s in SEVERITY_ORDER}
     if findings:
         top = findings[0]
@@ -212,16 +219,24 @@ def build_report(
     live = live_settlement_rows(records)
     expectations = check_expectations(run, scenario, overall)
     fp_target = scenario.expectations.max_false_positive_rate or DEFAULT_FP_TARGET
+    fairness = fairness_groups(records)
+    summary = _executive_summary(
+        run, overall, per_scenario, findings, undetected_fraud_agents(records, agents), live, expectations
+    )
+    for g in (g for g in fairness if g.flagged):
+        summary.append(
+            f"Equità: il profilo sintetico \"{g.profile}\" è {g.note.replace('blocked', 'bloccato').replace('more often than', 'più spesso di').replace('times while', 'volte mentre').replace('are never blocked', 'non sono mai bloccati')} "
+            f"({fmt_eur(g.blocked_amount_minor)} EUR di vendite oneste perse)."
+        )
     return Report(
         run=run,
         generated_at=datetime.now(UTC),
-        executive_summary=_executive_summary(
-            run, overall, per_scenario, findings, undetected_fraud_agents(records, agents), live, expectations
-        ),
+        executive_summary=summary,
         findings=findings,
         metrics_overall=overall,
         metrics_by_scenario=per_scenario,
         false_positives=fps,
+        fairness=fairness,
         inferred_rules=inferred,
         recommendations=_recommendations(findings, overall, fps, inferred, fp_target),
         live_settlements=live,

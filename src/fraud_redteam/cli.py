@@ -56,6 +56,12 @@ def _print_metrics(m: MetricSet) -> None:
         f"Fraud approved: {m.fraud_approved_count} (simulated loss EUR {m.simulated_loss_minor / 100:.2f})"
         f"   Live sandbox settlements: {m.live_settlements}"
     )
+    score = "n/a" if m.protection_score is None else f"{m.protection_score:.1f}/100"
+    typer.echo(
+        f"Protection score: {score}   Fraud that got through: EUR {m.simulated_loss_minor / 100:.2f}"
+        f"   Good customers turned away: EUR {m.legit_blocked_amount_minor / 100:.2f}"
+        f"   Honest sales challenged (3DS): EUR {m.legit_challenged_amount_minor / 100:.2f}"
+    )
 
 
 def _print_paths(paths: dict[str, Path]) -> None:
@@ -152,6 +158,19 @@ def compare(
     typer.echo(
         f"{run_a} -> {run_b}: closed {counts.get('closed', 0)}, new {counts.get('new', 0)},"
         f" persistent {counts.get('persistent', 0)}"
+    )
+    d = cmp.metric_deltas.get("overall", {})
+
+    def _fmt(name: str, eur: bool = False) -> str:
+        v = d.get(name)
+        if v is None:
+            return "n/a"
+        return f"{v / 100:+.2f} EUR" if eur else f"{v:+.1f}"
+
+    typer.echo(
+        f"Deltas (B - A): protection score {_fmt('protection_score')}, fraud that got through "
+        f"{_fmt('simulated_loss_minor', True)}, good customers turned away {_fmt('legit_blocked_amount_minor', True)},"
+        f" honest sales challenged {_fmt('legit_challenged_amount_minor', True)}"
     )
     for item in cmp.findings:
         typer.echo(f"  [{item.state}] {item.title}")

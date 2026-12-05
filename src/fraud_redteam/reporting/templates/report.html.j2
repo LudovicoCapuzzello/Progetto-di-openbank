@@ -31,6 +31,29 @@
 <div class="wrap">
   <section class="kpis">
     <div class="kpi">
+      <div class="label">Punteggio di protezione</div>
+      <div class="value">{% if m.protection_score is not none %}{{ m.protection_score|num }}<small>/100</small>{% else %}n/d{% endif %}</div>
+      <div class="hint">50% euro di frode fermati + 50% vendite oneste mantenute (3DS: 10% di abbandono stimato)</div>
+      {{ ui.bar((m.protection_score or 0) / 100, "s1", "Punteggio di protezione", 220) }}
+    </div>
+    <div class="kpi">
+      <div class="label">Frodi passate</div>
+      <div class="value">€ {{ m.simulated_loss_minor|eur }}</div>
+      <div class="hint">su € {{ m.fraud_attempted_amount_minor|eur }} di frodi tentate</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Clienti onesti respinti</div>
+      <div class="value">€ {{ m.legit_blocked_amount_minor|eur }}</div>
+      <div class="hint">vendite legittime bloccate dal motore, su € {{ m.legit_amount_minor|eur }}</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Vendite oneste in 3DS</div>
+      <div class="value">€ {{ m.legit_challenged_amount_minor|eur }}</div>
+      <div class="hint">attrito: pagamenti legittimi mandati in challenge</div>
+    </div>
+  </section>
+  <section class="kpis">
+    <div class="kpi">
       <div class="label">Detection rate</div>
       <div class="value">{{ m.detection_rate|pct }}</div>
       <div class="hint">{{ ((m.detection_rate or 0) * m.n_fraud)|round|int }} frodi su {{ m.n_fraud }} bloccate dal motore</div>
@@ -150,6 +173,27 @@
     <p class="empty">Nessun cliente legittimo bloccato dal motore.</p>
   {% endif %}
   </div>
+
+  {% if r.fairness %}
+  <h3>Equità per profilo cliente</h3>
+  <p class="lead">Profili sintetici (non persone reali): quanto spesso il motore blocca o mette in challenge ciascun tipo di cliente onesto, rispetto ai clienti abituali.</p>
+  <div class="card" style="overflow-x:auto">
+    <table>
+      <thead><tr><th>Profilo</th><th class="num">Pagamenti</th><th class="num">Bloccati</th><th class="num">In 3DS</th><th class="num">Tasso di blocco</th><th class="num">Vs clienti abituali</th><th class="num">Vendite perse (€)</th><th>Segnalazione</th></tr></thead>
+      <tbody>
+      {% for g in r.fairness %}
+        <tr{% if g.flagged %} style="font-weight:650"{% endif %}>
+          <td>{{ g.profile }}</td><td class="num">{{ g.n_payments }}</td><td class="num">{{ g.blocked }}</td><td class="num">{{ g.challenged }}</td>
+          <td class="num">{{ g.block_rate|pct }}</td>
+          <td class="num">{% if g.ratio_vs_reference is not none %}{{ g.ratio_vs_reference|num }}×{% else %}n/d{% endif %}</td>
+          <td class="num">{{ g.blocked_amount_minor|eur }}</td>
+          <td>{% if g.flagged %}⚠ {{ g.note }}{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
 
   <h2>5. Regole inferite e regole reali</h2>
   <p class="lead">Ciò che un attaccante black-box ricostruisce osservando solo gli esiti, confrontato con la configurazione vera del motore.</p>

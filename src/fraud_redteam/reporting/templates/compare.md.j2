@@ -8,6 +8,9 @@ Prima (A): `{{ cmp.run_a }}` ({{ a.run.scenario_id }}) · Dopo (B): `{{ cmp.run_
 
 | Metrica | Prima (A) | Dopo (B) | Delta (B − A) |
 |---|---:|---:|---:|
+| **Punteggio di protezione (0-100)** | {{ a.metrics_overall.protection_score|num }} | {{ b.metrics_overall.protection_score|num }} | {{ cmp.metric_deltas.overall.protection_score|delta("protection_score") }} |
+| Clienti onesti respinti | € {{ a.metrics_overall.legit_blocked_amount_minor|eur }} | € {{ b.metrics_overall.legit_blocked_amount_minor|eur }} | € {{ cmp.metric_deltas.overall.legit_blocked_amount_minor|delta("legit_blocked_amount_minor") }} |
+| Vendite oneste in 3DS | € {{ a.metrics_overall.legit_challenged_amount_minor|eur }} | € {{ b.metrics_overall.legit_challenged_amount_minor|eur }} | € {{ cmp.metric_deltas.overall.legit_challenged_amount_minor|delta("legit_challenged_amount_minor") }} |
 {% for name in ["detection_rate", "false_positive_rate", "legit_challenge_rate", "end_to_end_block_rate"] %}
 | {{ name|metric }} | {{ a.metrics_overall[name]|pct }} | {{ b.metrics_overall[name]|pct }} | {{ cmp.metric_deltas.overall[name]|delta(name) }} |
 {% endfor %}

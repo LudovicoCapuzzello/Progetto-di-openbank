@@ -5,6 +5,9 @@ from __future__ import annotations
 from fraud_redteam.models import Comparison, ComparisonItem, MetricSet, Report
 
 COMPARED_METRICS: tuple[str, ...] = (
+    "protection_score",
+    "legit_blocked_amount_minor",
+    "legit_challenged_amount_minor",
     "n_payments",
     "n_fraud",
     "n_legit",

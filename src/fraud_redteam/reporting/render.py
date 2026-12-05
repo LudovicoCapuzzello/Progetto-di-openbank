@@ -59,11 +59,17 @@ METRICS_IT: dict[str, str] = {
     "time_to_detect_attempts": "Time-to-detect (tentativi)",
     "time_to_detect_sim_seconds": "Time-to-detect (s simulati)",
     "live_settlements": "Regolamenti live",
+    "protection_score": "Punteggio di protezione (0-100)",
+    "legit_blocked_amount_minor": "Clienti onesti respinti (EUR)",
+    "legit_challenged_amount_minor": "Vendite oneste in 3DS (EUR)",
 }
 RATE_METRICS = {"detection_rate", "end_to_end_block_rate", "false_positive_rate", "legit_challenge_rate", "precision"}
+EUR_METRICS = {"simulated_loss_minor", "legit_blocked_amount_minor", "legit_challenged_amount_minor"}
 # Metrics where a higher value is better (for coloring deltas in compare).
-HIGHER_IS_BETTER = {"detection_rate", "end_to_end_block_rate", "precision"}
+HIGHER_IS_BETTER = {"detection_rate", "end_to_end_block_rate", "precision", "protection_score"}
 LOWER_IS_BETTER = {
+    "legit_blocked_amount_minor",
+    "legit_challenged_amount_minor",
     "false_positive_rate",
     "legit_challenge_rate",
     "fraud_approved_count",
@@ -117,7 +123,7 @@ def _delta(name: str, value: float | None) -> str:
         return "n/d"
     if name in RATE_METRICS:
         return f"{value * 100:+.1f} pt".replace(".", ",")
-    if name == "simulated_loss_minor":
+    if name in EUR_METRICS:
         sign = "+" if value > 0 else "-" if value < 0 else "±"
         return f"{sign}{fmt_eur(abs(value))}"
     return f"{value:+.1f}".replace(".", ",") if not float(value).is_integer() else f"{int(value):+d}"

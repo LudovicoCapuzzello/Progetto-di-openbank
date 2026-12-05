@@ -32,6 +32,20 @@
     <table>
       <thead><tr><th>Metrica</th><th>Prima (A)</th><th>Dopo (B)</th><th class="num">Delta (B − A)</th></tr></thead>
       <tbody>
+        {% set d = cmp.metric_deltas.overall.protection_score %}
+        <tr style="font-weight:650">
+          <td>Punteggio di protezione (0-100)</td><td class="num" style="text-align:left">{{ ma.protection_score|num }}</td>
+          <td class="num" style="text-align:left">{{ mb.protection_score|num }}</td>
+          <td class="num {{ d|delta_class('protection_score') }}">{{ d|delta('protection_score') }}</td>
+        </tr>
+        {% for name in ["legit_blocked_amount_minor", "legit_challenged_amount_minor"] %}
+        {% set d = cmp.metric_deltas.overall[name] %}
+        <tr>
+          <td>{{ name|metric }}</td><td class="num" style="text-align:left">€ {{ ma[name]|eur }}</td>
+          <td class="num" style="text-align:left">€ {{ mb[name]|eur }}</td>
+          <td class="num {{ d|delta_class(name) }}">€ {{ d|delta(name) }}</td>
+        </tr>
+        {% endfor %}
       {% for name, series in [("detection_rate", "s1"), ("false_positive_rate", "s2"), ("legit_challenge_rate", "s2"), ("end_to_end_block_rate", "s1")] %}
         {% set d = cmp.metric_deltas.overall[name] %}
         <tr>
