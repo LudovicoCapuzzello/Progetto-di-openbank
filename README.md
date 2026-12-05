@@ -30,7 +30,11 @@ uv run fraud-redteam run config/scenarios/demo.yaml
 uv run fraud-redteam run config/scenarios/demo.yaml --rules config/fraud_rules_hardened.yaml
 # 3. Varchi chiusi, nuovi e persistenti tra i due run
 uv run fraud-redteam compare <run_id_1> <run_id_2>
+# 4. Attaccanti adattivi: bandit contro Claude Haiku (serve ANTHROPIC_API_KEY, altrimenti l'agente Claude usa il bandit)
+uv run fraud-redteam run config/scenarios/adaptive.yaml
 ```
+
+Con il ruleset base lo scenario `demo` non rispetta le soglie attese (`Expectations: FAILED`); con `fraud_rules_hardened.yaml` le rispetta (`PASSED`). Il varco che resta aperto anche nel ruleset rafforzato è il low-and-slow: ogni identità sembra un cliente normale e per vederlo serve una correlazione tra entità che il motore a regole non fa.
 
 Regolamento live su sandbox (Stripe test mode + Open Bank Project), con un tetto di chiamate per rail:
 

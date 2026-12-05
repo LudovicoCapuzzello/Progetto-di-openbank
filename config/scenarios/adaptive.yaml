@@ -1,0 +1,50 @@
+# Adaptive attackers: the bandit baseline and the Claude-driven agent attack the same ruleset,
+# next to a small population of legitimate customers. Compare them in the report
+# (per-scenario rows adaptive_bandit / adaptive_llm: approved fraud, loss, time-to-detect).
+#
+# adaptive_llm calls Claude Haiku 5.5 through the Anthropic API: it needs ANTHROPIC_API_KEY in .env
+# (or `ant auth login`). Without credentials, or past max_llm_calls, it falls back to the bandit
+# policy for the remaining steps; the audit log records why (llm_unavailable / llm_error).
+schema_version: 1
+id: adaptive
+description: >-
+  Bandit baseline vs Claude Haiku adaptive attacker against the same ruleset, with legitimate
+  customers to keep false positives in view
+target: mock-local
+seed: 7
+simulated_start: "2026-01-05T08:00:00Z"
+simulated_duration: 2d
+budget:
+  max_transactions: 160          # also the attempt budget of each adaptive agent
+  max_wall_clock: 600s
+  max_llm_calls: 40              # run-wide cap on Claude calls
+three_ds:
+  pass_probability_legit: 0.95
+  pass_probability_fraud: 0.10
+settlement:
+  stripe: {enabled: false}
+  obp: {enabled: false}
+agents:
+  # ---------------- adaptive fraud ----------------
+  - type: adaptive_bandit
+    count: 1
+    start_offset: 1h
+  - type: adaptive_llm
+    count: 1
+    start_offset: 1h
+    params:
+      model: claude-haiku-5-5
+      effort: low
+      max_llm_calls: 40
+  # ---------------- legitimate ----------------
+  - type: benign_regular
+    count: 8
+    params:
+      purchases_per_week: [3, 10]
+      amount_range_eur: [15, 120]
+  - type: benign_traveler
+    count: 2
+    params: {home_country: IT, travel_country: US}
+  - type: benign_new_customer
+    count: 2
+    params: {account_age_days: 0, first_purchase_delay_hours: [0.5, 12]}

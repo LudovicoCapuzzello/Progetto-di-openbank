@@ -12,8 +12,13 @@
 # - bank transfers:        velocity_bank_account_1h, velocity_bank_account_24h, bank_accounts_per_device_24h
 # - new accounts:          amount_new_account now covers accounts younger than 30 days
 # - BIN enumeration:       sequential_cards_device_24h, sequential_cards_ip_24h
+# - velocity abuse:        velocity_card_1h_soft (3DS from the 3rd use of a card within 1h)
+# - micro-amount testing:  micro_amount_3ds (3DS on every payment under 3 EUR)
 # Residual risk accepted on purpose: a card/IP country mismatch alone on an established account
 # still scores only 15 (travellers).
+# Residual risk NOT closable with these rule types: low-and-slow. Every mule identity has its own
+# card, device, IP and aged account and pays a small amount about once a day, so each entity looks
+# like a regular customer. Catching it needs cross-entity (graph) correlation, not in this engine.
 
 version: 1
 name: hardened
@@ -46,6 +51,24 @@ rules:
     max_count: 10
     score: 50
     reason_code: VELOCITY_CARD_24H
+  # Added after the second red-team run: velocity abuse got 5 payments per card through
+  # before velocity_card_1h fired. A 3rd use of the same card within an hour now triggers 3DS;
+  # no legitimate profile in the simulation pays more than twice an hour with one card.
+  - id: velocity_card_1h_soft
+    type: velocity
+    entity: card
+    window: 1h
+    max_count: 2
+    score: 30
+    reason_code: VELOCITY_CARD_SOFT
+  # Added after the second red-team run: card testers' first micro-payments were approved
+  # before the device rules had enough history. Any payment under 3 EUR now triggers 3DS.
+  - id: micro_amount_3ds
+    type: amount_threshold
+    max_amount_eur: 0
+    when: {amount_lt_eur: 3}
+    score: 30
+    reason_code: MICRO_AMOUNT
   - id: velocity_device_1h
     type: velocity
     entity: device
